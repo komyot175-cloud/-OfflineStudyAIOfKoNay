@@ -1,301 +1,396 @@
 package com.offline.studyai
 
+import android.content.ContentValues
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
-import android.os.Bundle
-import android.provider.OpenableColumns
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
+import java.io.InputStream
+import java.util.Locale
 
-class MainActivity : ComponentActivity() {
-    private lateinit var pdfDb: PdfDatabase
+data class SearchHit(
+    val fileName: String,
+    val subject: String,
+    val page: Int,
+    val score: Int,
+    val snippet: String
+)
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        pdfDb = PdfDatabase(this)
+data class PdfFileSummary(
+    val fileName: String,
+    val subject: String,
+    val pageCount: Int
+)
 
-        setContent {
-            MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = Color(0xFF4F9CF9),
-                    secondary = Color(0xFF22C55E),
-                    background = Color(0xFF0F172A),
-                    surface = Color(0xFF1E293B),
-                    onPrimary = Color.White,
-                    onBackground = Color(0xFFF1F5F9),
-                    onSurface = Color(0xFFF1F5F9)
-                )
-            ) {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background
-                ) {
-                    StudyAiScreen(pdfDb)
-                }
-            }
-        }
-    }
-}
+data class ParsedMcq(
+    val number: String,
+    val questionText: String,
+    val options: Map<String, String>
+)
 
-@Composable
-fun StudyAiScreen(pdfDb: PdfDatabase) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+data class SolvedMcqResult(
+    val number: String,
+    val questionPreview: String,
+    val chosenLetter: String,
+    val chosenText: String,
+    val confidencePercent: Int,
+    val explanation: String,
+    val sourceInfo: String
+)
 
-    val subjects = listOf("Chemistry", "Math", "Physics", "Biology", "English", "All")
-    var selectedSubject by remember { mutableStateOf("Chemistry") }
-    var query by remember { mutableStateOf("") }
-    var statusMessage by remember { mutableStateOf("Ready — PDF ထည့်ပြီး မေးခွန်းရှာနိုင်ပါပြီ") }
-    var isBusy by remember { mutableStateOf(false) }
+class PdfDatabase(private val context: Context) :
+    SQLiteOpenHelper(context, "offline_study_kb.db", null, 1) {
 
-    var files by remember { mutableStateOf(emptyList<PdfFileSummary>()) }
-    var results by remember { mutableStateOf(emptyList<SearchHit>()) }
-
-    fun refreshFiles() {
-        scope.launch {
-            files = withContext(Dispatchers.IO) { pdfDb.listFiles(selectedSubject) }
-        }
+    init {
+        PDFBoxResourceLoader.init(context.applicationContext)
     }
 
-    LaunchedEffect(selectedSubject) {
-        refreshFiles()
-    }
-
-    val pdfPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris: List<Uri> ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        val targetSubject = if (selectedSubject == "All") "Chemistry" else selectedSubject
-        scope.launch {
-            isBusy = true
-            var totalPages = 0
-            var count = 0
-            for (uri in uris) {
-                val fileName = getDisplayFileName(context, uri)
-                statusMessage = "Indexing $fileName ($targetSubject)..."
-                try {
-                    val pages = withContext(Dispatchers.IO) {
-                        pdfDb.indexPdf(uri, targetSubject, fileName)
-                    }
-                    totalPages += pages
-                    count++
-                } catch (e: Exception) {
-                    statusMessage = "Error reading $fileName: ${e.message}"
-                }
-            }
-            refreshFiles()
-            statusMessage = "✅ $targetSubject ထဲ PDF $count ဖိုင် (စာမျက်နှာ $totalPages) ထည့်ပြီးပါပြီ"
-            isBusy = false
-        }
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp)
-    ) {
-        Text(
-            text = "OfflineStudyAI v1.0",
-            fontSize = 24.sp,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.primary
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE pdf_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subject TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                page_count INTEGER NOT NULL
+            )
+            """.trimIndent()
         )
-        Text(
-            text = "100% Offline Multi-Subject PDF Verifier",
-            fontSize = 13.sp,
-            color = Color(0xFF94A3B8)
+        db.execSQL(
+            """
+            CREATE TABLE pdf_pages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subject TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                page_num INTEGER NOT NULL,
+                content TEXT NOT NULL
+            )
+            """.trimIndent()
         )
+        db.execSQL("CREATE INDEX idx_pages_subject ON pdf_pages(subject)")
+    }
 
-        Spacer(modifier = Modifier.height(12.dp))
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        db.execSQL("DROP TABLE IF EXISTS pdf_files")
+        db.execSQL("DROP TABLE IF EXISTS pdf_pages")
+        onCreate(db)
+    }
 
-        // Subject selector chips
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(subjects) { subject ->
-                FilterChip(
-                    selected = selectedSubject == subject,
-                    onClick = { selectedSubject = subject },
-                    label = { Text(subject) }
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // Import PDF button + status
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Button(
-                onClick = { pdfPicker.launch(arrayOf("application/pdf")) },
-                enabled = !isBusy,
-                modifier = Modifier.weight(1f)
-            ) {
-                Text(
-                    if (selectedSubject == "All") "📄 PDF ထည့် (Chemistry)"
-                    else "📄 PDF ထည့် ($selectedSubject)"
-                )
-            }
-        }
-
-        if (isBusy) {
-            Spacer(modifier = Modifier.height(8.dp))
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(text = statusMessage, fontSize = 12.sp, color = Color(0xFFCBD5E1))
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // Query / MCQ box
-        OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
-            label = { Text("မေးခွန်း / MCQ ရိုက်ထည့်ပါ (English or Myanmar)") },
-            placeholder = { Text("ဥပမာ: What is the molarity of H2SO4...") },
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 90.dp, max = 140.dp),
-            shape = RoundedCornerShape(12.dp)
-        )
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        Button(
-            onClick = {
-                if (query.isBlank()) {
-                    statusMessage = "မေးခွန်းစာသား အရင်ရိုက်ထည့်ပါ"
-                    return@Button
-                }
-                scope.launch {
-                    isBusy = true
-                    statusMessage = "PDF တွေထဲ ရှာနေပါတယ်..."
-                    val found = withContext(Dispatchers.IO) {
-                        pdfDb.search(selectedSubject, query, limit = 8)
-                    }
-                    results = found
-                    statusMessage = if (found.isEmpty()) {
-                        "PDF ထဲမှာ တိုက်ရိုက်မတွေ့ပါ (v3 မှာ Offline AI က ဖြေပေးပါမည်)"
-                    } else {
-                        "✅ PDF ထဲမှာ အကိုက်ညီဆုံး ရလဒ် ${found.size} ခု တွေ့ပါတယ်"
-                    }
-                    isBusy = false
-                }
-            },
-            enabled = !isBusy,
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
-        ) {
-            Text("🔍 PDF နဲ့ တိုက်စစ်မည်", fontWeight = FontWeight.Bold)
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            if (results.isNotEmpty()) {
-                item {
-                    Text(
-                        "ရှာဖွေမှု ရလဒ်များ",
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.secondary
-                    )
-                }
-                items(results) { hit ->
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(
-                                text = "[PDF] ${hit.subject} • ${hit.fileName} (p.${hit.page})",
-                                color = MaterialTheme.colorScheme.primary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(text = hit.snippet, fontSize = 14.sp, lineHeight = 20.sp)
-                        }
+    fun preloadAssetsPdfs(): Int {
+        var loadedCount = 0
+        try {
+            val assetFiles = context.assets.list("")?.filter { it.lowercase(Locale.ROOT).endsWith(".pdf") } ?: emptyList()
+            val existing = listFiles("All").map { it.fileName }.toSet()
+            for (fileName in assetFiles) {
+                if (fileName !in existing) {
+                    val subject = detectSubjectFromName(fileName)
+                    context.assets.open(fileName).use { stream ->
+                        indexStream(stream, subject, fileName)
+                        loadedCount++
                     }
                 }
             }
+        } catch (_: Exception) {
+        }
+        return loadedCount
+    }
 
-            if (files.isNotEmpty()) {
-                item {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        "ထည့်ထားပြီးသော PDF များ (${files.size})",
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF94A3B8)
-                    )
-                }
-                items(files) { file ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color(0xFF1E293B), RoundedCornerShape(10.dp))
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(file.fileName, fontWeight = FontWeight.Medium, fontSize = 13.sp)
-                            Text(
-                                "${file.subject} • ${file.pageCount} pages",
-                                fontSize = 11.sp,
-                                color = Color(0xFF94A3B8)
-                            )
-                        }
-                        TextButton(onClick = {
-                            scope.launch {
-                                withContext(Dispatchers.IO) {
-                                    pdfDb.deleteFile(file.subject, file.fileName)
-                                }
-                                refreshFiles()
-                            }
-                        }) {
-                            Text("✕", color = Color(0xFFF87171))
-                        }
-                    }
-                }
-            }
+    private fun detectSubjectFromName(name: String): String {
+        val lower = name.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("chem") -> "Chemistry"
+            lower.contains("phys") -> "Physics"
+            lower.contains("math") -> "Math"
+            lower.contains("bio") -> "Biology"
+            lower.contains("eng") -> "English"
+            else -> "General"
         }
     }
-}
 
-private fun getDisplayFileName(context: Context, uri: Uri): String {
-    var result: String? = null
-    if (uri.scheme == "content") {
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0) result = cursor.getString(idx)
+    fun indexPdf(uri: Uri, subject: String, fileName: String): Int {
+        val inputStream = context.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Cannot open PDF file")
+        return inputStream.use { stream -> indexStream(stream, subject, fileName) }
+    }
+
+    private fun indexStream(inputStream: InputStream, subject: String, fileName: String): Int {
+        var indexedPages = 0
+        val document = PDDocument.load(inputStream)
+        document.use { doc ->
+            val totalPages = doc.numberOfPages
+            val stripper = PDFTextStripper()
+            val db = writableDatabase
+
+            db.beginTransaction()
+            try {
+                db.delete("pdf_files", "file_name = ?", arrayOf(fileName))
+                db.delete("pdf_pages", "file_name = ?", arrayOf(fileName))
+
+                for (page in 1..totalPages) {
+                    stripper.startPage = page
+                    stripper.endPage = page
+                    val rawText = stripper.getText(doc) ?: ""
+                    val cleanText = rawText.replace(Regex("\\s+"), " ").trim()
+                    if (cleanText.isNotEmpty()) {
+                        val values = ContentValues().apply {
+                            put("subject", subject)
+                            put("file_name", fileName)
+                            put("page_num", page)
+                            put("content", cleanText)
+                        }
+                        db.insert("pdf_pages", null, values)
+                        indexedPages++
+                    }
+                }
+
+                val fileValues = ContentValues().apply {
+                    put("subject", subject)
+                    put("file_name", fileName)
+                    put("page_count", indexedPages)
+                }
+                db.insert("pdf_files", null, fileValues)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
             }
         }
+        return indexedPages
     }
-    return result ?: "document_${System.currentTimeMillis()}.pdf"
+
+    fun listFiles(subject: String): List<PdfFileSummary> {
+        val db = readableDatabase
+        val cursor = if (subject == "All") {
+            db.rawQuery("SELECT file_name, subject, page_count FROM pdf_files ORDER BY subject, file_name", null)
+        } else {
+            db.rawQuery("SELECT file_name, subject, page_count FROM pdf_files WHERE subject = ? ORDER BY file_name", arrayOf(subject))
+        }
+        val results = mutableListOf<PdfFileSummary>()
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                results.add(PdfFileSummary(c.getString(0), c.getString(1), c.getInt(2)))
+            }
+        }
+        return results
+    }
+
+    fun deleteFile(subject: String, fileName: String) {
+        val db = writableDatabase
+        db.delete("pdf_files", "subject = ? AND file_name = ?", arrayOf(subject, fileName))
+        db.delete("pdf_pages", "subject = ? AND file_name = ?", arrayOf(subject, fileName))
+    }
+
+    fun solveBatchMcqs(subject: String, rawInput: String): List<SolvedMcqResult> {
+        val mcqs = parseMcqs(rawInput)
+        return mcqs.map { mcq -> solveSingleMcq(subject, mcq) }
+    }
+
+    private fun parseMcqs(rawInput: String): List<ParsedMcq> {
+        val normalized = rawInput.replace("\r\n", "\n").trim()
+        // Split by numbered question start like "1.", "2.", "10."
+        val blocks = Regex("(?=^\\s*\\d{1,2}[.)]\\s+)", RegexOption.MULTILINE)
+            .split(normalized)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
+        val parsed = mutableListOf<ParsedMcq>()
+        for ((index, block) in blocks.withIndex()) {
+            val numMatch = Regex("^(\\d{1,2})[.)]\\s+").find(block)
+            val number = numMatch?.groupValues?.get(1) ?: (index + 1).toString()
+            val body = if (numMatch != null) block.substring(numMatch.range.last + 1).trim() else block
+
+            val optMatches = Regex("(?:^|\\s)([A-D])[.)]\\s+").findAll(body).toList()
+            val options = linkedMapOf<String, String>()
+            val questionText = if (optMatches.isNotEmpty()) {
+                body.substring(0, optMatches.first().range.first).trim()
+            } else {
+                body
+            }
+
+            for (i in optMatches.indices) {
+                val letter = optMatches[i].groupValues[1]
+                val start = optMatches[i].range.last + 1
+                val end = if (i + 1 < optMatches.size) optMatches[i + 1].range.first else body.length
+                val optText = body.substring(start, end).replace(Regex("\\s+"), " ").trim()
+                if (optText.isNotEmpty()) {
+                    options[letter] = optText
+                }
+            }
+
+            parsed.add(ParsedMcq(number, questionText.replace(Regex("\\s+"), " "), options))
+        }
+        return parsed
+    }
+
+    private fun solveSingleMcq(subject: String, mcq: ParsedMcq): SolvedMcqResult {
+        val queryKeywords = extractKeywords(mcq.questionText)
+        val preview = if (mcq.questionText.length > 75) mcq.questionText.take(75) + "..." else mcq.questionText
+
+        if (queryKeywords.isEmpty()) {
+            return SolvedMcqResult(mcq.number, preview, "?", "ရှာမတွေ့ပါ", 0, "မေးခွန်းစာသား မပြည့်စုံပါ။", "No match")
+        }
+
+        val db = readableDatabase
+        val cursor = if (subject == "All") {
+            db.rawQuery("SELECT file_name, subject, page_num, content FROM pdf_pages", null)
+        } else {
+            db.rawQuery("SELECT file_name, subject, page_num, content FROM pdf_pages WHERE subject = ?", arrayOf(subject))
+        }
+
+        var bestWindow = ""
+        var bestScore = -1
+        var bestFile = ""
+        var bestPage = 0
+        var bestSubject = ""
+
+        // Clean blank dots from question for phrase matching
+        val cleanQuestionParts = mcq.questionText.lowercase(Locale.ROOT)
+            .split(Regex("\\.{2,}|_{2,}"))
+            .map { it.trim() }
+            .filter { it.length >= 6 }
+
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                val fileName = c.getString(0)
+                val rowSubject = c.getString(1)
+                val pageNum = c.getInt(2)
+                val content = c.getString(3)
+                val lowerContent = content.lowercase(Locale.ROOT)
+
+                // Find best anchor index
+                var matchedCount = 0
+                var firstIdx = -1
+                for (kw in queryKeywords) {
+                    val idx = lowerContent.indexOf(kw)
+                    if (idx >= 0) {
+                        matchedCount++
+                        if (firstIdx < 0) firstIdx = idx
+                    }
+                }
+                if (matchedCount == 0) continue
+
+                var score = matchedCount * 3
+                for (part in cleanQuestionParts) {
+                    val pIdx = lowerContent.indexOf(part)
+                    if (pIdx >= 0) {
+                        score += 10
+                        firstIdx = pIdx
+                    }
+                }
+
+                if (score > bestScore) {
+                    bestScore = score
+                    bestFile = fileName
+                    bestPage = pageNum
+                    bestSubject = rowSubject
+                    val start = (firstIdx - 120).coerceAtLeast(0)
+                    val end = (firstIdx + 260).coerceAtMost(content.length)
+                    bestWindow = content.substring(start, end).trim()
+                }
+            }
+        }
+
+        if (bestScore <= 0 || bestWindow.isEmpty()) {
+            return SolvedMcqResult(
+                number = mcq.number,
+                questionPreview = preview,
+                chosenLetter = "?",
+                chosenText = "PDF ထဲ မတွေ့ပါ",
+                confidencePercent = 0,
+                explanation = "လက်ရှိ PDF Database ထဲမှာ ဒီမေးခွန်းနဲ့ ကိုက်ညီတဲ့ အချက်အလက် မတွေ့ပါ။",
+                sourceInfo = "Not found in PDF"
+            )
+        }
+
+        val lowerWindow = bestWindow.lowercase(Locale.ROOT)
+        var bestLetter = "?"
+        var bestOptText = ""
+        var bestOptScore = -1
+        var secondOptScore = 0
+
+        if (mcq.options.isNotEmpty()) {
+            for ((letter, optText) in mcq.options) {
+                val lowerOpt = optText.lowercase(Locale.ROOT).trim()
+                var oScore = 0
+
+                // Direct option match near question text
+                if (lowerOpt.length >= 2 && lowerWindow.contains(lowerOpt)) {
+                    oScore += 12
+                }
+                // Word-by-word match
+                val optWords = extractKeywords(optText)
+                for (w in optWords) {
+                    if (lowerWindow.contains(w)) oScore += 4
+                }
+                // Check if answer key pattern exists e.g. "Ans: A" or "Answer: A" or "(A)"
+                if (Regex("(?:ans|answer)[:\\s]+$letter\\b", RegexOption.IGNORE_CASE).containsMatchIn(bestWindow)) {
+                    oScore += 20
+                }
+                // Check fill-in-the-blank replacement match
+                if (mcq.questionText.contains("...") || mcq.questionText.contains("___")) {
+                    val filled = mcq.questionText.lowercase(Locale.ROOT)
+                        .replace(Regex("\\.{2,}|_{2,}"), lowerOpt)
+                        .replace(Regex("\\s+"), " ")
+                        .trim()
+                    val shortFilled = filled.take(45)
+                    if (shortFilled.length >= 10 && lowerWindow.contains(shortFilled)) {
+                        oScore += 25
+                    }
+                }
+
+                if (oScore > bestOptScore) {
+                    secondOptScore = bestOptScore.coerceAtLeast(0)
+                    bestOptScore = oScore
+                    bestLetter = letter
+                    bestOptText = optText
+                } else if (oScore > secondOptScore) {
+                    secondOptScore = oScore
+                }
+            }
+        }
+
+        // Confidence percentage calculation
+        val rawConfidence = if (mcq.options.isEmpty()) {
+            (bestScore * 6).coerceIn(50, 95)
+        } else {
+            val base = when {
+                bestOptScore >= 20 -> 92
+                bestOptScore >= 12 -> 84
+                bestOptScore >= 6 -> 68
+                bestOptScore > 0 -> 52
+                else -> 30
+            }
+            val marginBonus = ((bestOptScore - secondOptScore).coerceIn(0, 12) / 2)
+            (base + marginBonus).coerceIn(30, 98)
+        }
+
+        val cleanSnippet = if (bestWindow.length > 160) bestWindow.take(160) + "..." else bestWindow
+
+        return SolvedMcqResult(
+            number = mcq.number,
+            questionPreview = preview,
+            chosenLetter = bestLetter,
+            chosenText = if (bestOptText.isNotEmpty()) bestOptText else "အပိုဒ်တိုက်စစ်ရလဒ်",
+            confidencePercent = rawConfidence,
+            explanation = cleanSnippet,
+            sourceInfo = "$bestSubject • $bestFile (p.$bestPage)"
+        )
+    }
+
+    private fun extractKeywords(text: String): List<String> {
+        val stopWords = setOf(
+            "the", "and", "for", "are", "but", "not", "you", "all", "can", "was",
+            "that", "with", "from", "this", "what", "which", "when", "where", "how",
+            "does", "will", "have", "has", "been", "into", "than", "then", "they",
+            "its", "their", "true", "false", "following", "statement"
+        )
+        return Regex("[a-z0-9\\u1000-\\u109F]+")
+            .findAll(text.lowercase(Locale.ROOT))
+            .map { it.value }
+            .filter { it.length >= 2 && it !in stopWords }
+            .distinct()
+            .toList()
+    }
 }
