@@ -33,10 +33,13 @@ data class ChatMsg(val isUser: Boolean, val text: String, val meta: String = "")
 
 class MainActivity : ComponentActivity() {
     private lateinit var pdfDb: PdfDatabase
+    private lateinit var localAi: LocalAiEngine
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pdfDb = PdfDatabase(this)
+        localAi = LocalAiEngine(this)
+        localAi.loadSavedModel()
 
         setContent {
             MaterialTheme(
@@ -54,7 +57,7 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    OfflineStudyRoot(pdfDb)
+                    OfflineStudyRoot(pdfDb, localAi)
                 }
             }
         }
@@ -62,8 +65,8 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun OfflineStudyRoot(pdfDb: PdfDatabase) {
-    var currentTab by remember { mutableIntStateOf(0) } // 0=MCQ, 1=Chat, 2=Database, 3=Settings
+fun OfflineStudyRoot(pdfDb: PdfDatabase, localAi: LocalAiEngine) {
+    var currentTab by remember { mutableIntStateOf(0) }
     var selectedSubject by remember { mutableStateOf("All") }
     val subjects = listOf("All", "Chemistry", "Math", "Physics", "Biology", "English")
 
@@ -104,10 +107,10 @@ fun OfflineStudyRoot(pdfDb: PdfDatabase) {
                 .padding(innerPadding)
         ) {
             when (currentTab) {
-                0 -> McqSolverTab(pdfDb, subjects, selectedSubject, { selectedSubject = it }, { currentTab = 3 })
-                1 -> AiChatTab(pdfDb, subjects, selectedSubject) { selectedSubject = it }
+                0 -> McqSolverTab(pdfDb, localAi, subjects, selectedSubject, { selectedSubject = it }, { currentTab = 3 })
+                1 -> AiChatTab(pdfDb, localAi, subjects, selectedSubject) { selectedSubject = it }
                 2 -> DatabaseManagerTab(pdfDb, subjects, selectedSubject) { selectedSubject = it }
-                3 -> SettingsTab(pdfDb) { currentTab = 2 }
+                3 -> SettingsTab(pdfDb, localAi) { currentTab = 2 }
             }
         }
     }
@@ -116,6 +119,7 @@ fun OfflineStudyRoot(pdfDb: PdfDatabase) {
 @Composable
 fun McqSolverTab(
     pdfDb: PdfDatabase,
+    localAi: LocalAiEngine,
     subjects: List<String>,
     selectedSubject: String,
     onSubjectChange: (String) -> Unit,
@@ -123,7 +127,9 @@ fun McqSolverTab(
 ) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
+    val aiReady by localAi.isReady.collectAsState()
 
+    var useAi by remember { mutableStateOf(true) }
     var questionInput by remember { mutableStateOf("") }
     var statusText by remember { mutableStateOf("အသင့်ဖြစ်ပါပြီ (100% Offline)") }
     var isBusy by remember { mutableStateOf(false) }
@@ -142,7 +148,6 @@ fun McqSolverTab(
             .fillMaxSize()
             .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
-        // Header bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -154,24 +159,26 @@ fun McqSolverTab(
                 }
                 Spacer(modifier = Modifier.width(4.dp))
                 Column {
-                    Text("OfflineStudyAI v3.0", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("OfflineStudyAI v3.1", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     Text(dbStats, fontSize = 11.sp, color = Color(0xFF94A3B8))
                 }
             }
-            Surface(color = Color(0xFF065F46), shape = RoundedCornerShape(8.dp)) {
+            Surface(
+                color = if (aiReady) Color(0xFF065F46) else Color(0xFF334155),
+                shape = RoundedCornerShape(8.dp)
+            ) {
                 Text(
-                    "100% Offline",
+                    if (aiReady) "🤖 AI Ready" else "PDF Only",
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                     fontSize = 11.sp,
-                    color = Color(0xFF6EE7B7),
+                    color = if (aiReady) Color(0xFF6EE7B7) else Color(0xFFCBD5E1),
                     fontWeight = FontWeight.Bold
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
 
-        // Subject selector
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             items(subjects) { subject ->
                 FilterChip(
@@ -182,28 +189,44 @@ fun McqSolverTab(
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
 
-        // Big spacious MCQ input
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = useAi,
+                onClick = { useAi = true },
+                label = { Text("🤖 PDF + AI", fontSize = 12.sp) }
+            )
+            FilterChip(
+                selected = !useAi,
+                onClick = { useAi = false },
+                label = { Text("⚡ PDF မြန်ဆန်", fontSize = 12.sp) }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
         OutlinedTextField(
             value = questionInput,
             onValueChange = { questionInput = it },
             placeholder = {
                 Text(
-                    "MCQ 1 ပုဒ်မှ 100 ပုဒ်အထိ ထည့်ပါ...\nဥပမာ:\nQ1. ...\nA. ... B. ... C. ... D. ...",
+                    "MCQ 1 ပုဒ်မှ 100 ပုဒ်အထိ ထည့်ပါ...\nQ1. ... A. ... B. ... C. ... D. ...",
                     fontSize = 13.sp,
                     color = Color(0xFF64748B)
                 )
             },
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 130.dp, max = 200.dp),
+                .heightIn(min = 120.dp, max = 185.dp),
             shape = RoundedCornerShape(12.dp)
         )
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-        // Main Check + Clear buttons side by side (like G12 v6!)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -216,12 +239,70 @@ fun McqSolverTab(
                     }
                     scope.launch {
                         isBusy = true
-                        statusText = "PDF Database နဲ့ တိုက်စစ်နေပါတယ်..."
-                        val solved = withContext(Dispatchers.IO) {
-                            pdfDb.solveMcqBatch(selectedSubject, questionInput)
+                        results = emptyList()
+                        val mcqs = withContext(Dispatchers.IO) { pdfDb.parseMcqs(questionInput) }
+
+                        if (useAi && aiReady) {
+                            val built = mutableListOf<SolvedMcqResult>()
+                            for ((idx, mcq) in mcqs.withIndex()) {
+                                statusText = "🤖 AI စစ်ဆေးနေပါတယ် (${idx + 1}/${mcqs.size})..."
+                                val hits = withContext(Dispatchers.IO) {
+                                    pdfDb.search(selectedSubject, mcq.questionText, limit = 2)
+                                }
+                                val contextText = hits.joinToString("\n") {
+                                    "[${it.fileName} p.${it.page}] ${it.snippet}"
+                                }
+                                val optsText = mcq.options.entries.joinToString(" ") {
+                                    "${it.key}. ${it.value}"
+                                }
+                                val prompt = buildString {
+                                    appendLine("You are a strict exam answer verifier.")
+                                    appendLine("Reference PDF notes:")
+                                    appendLine(if (contextText.isBlank()) "(none)" else contextText)
+                                    appendLine()
+                                    appendLine("Question ${mcq.number}: ${mcq.questionText}")
+                                    appendLine("Options: $optsText")
+                                    appendLine()
+                                    appendLine("Read carefully for words like NOT/EXCEPT/FALSE. Reply ONLY in one short line:")
+                                    appendLine("ANSWER: <letter> | REASON: <brief proof>")
+                                }
+                                val raw = localAi.ask(prompt)
+                                val letterMatch = Regex("ANSWER:\\s*([A-Da-d])", RegexOption.IGNORE_CASE).find(raw)
+                                    ?: Regex("\\b([A-Da-d])\\b").find(raw)
+                                val chosenLetter = letterMatch?.groupValues?.get(1)?.uppercase() ?: "?"
+                                val chosenText = mcq.options[chosenLetter] ?: raw.take(60)
+                                val reasonPart = raw.substringAfter("REASON:", raw).trim().take(180)
+                                val src = if (hits.isNotEmpty()) {
+                                    "[PDF + AI] ${hits.first().fileName} (p.${hits.first().page})"
+                                } else {
+                                    "[AI Calculated]"
+                                }
+                                built.add(
+                                    SolvedMcqResult(
+                                        number = mcq.number,
+                                        questionPreview = mcq.questionText.take(100),
+                                        chosenLetter = chosenLetter,
+                                        chosenText = chosenText,
+                                        confidencePercent = if (hits.isNotEmpty()) 94 else 85,
+                                        explanation = reasonPart,
+                                        sourceInfo = src
+                                    )
+                                )
+                                results = built.toList()
+                            }
+                            statusText = "✅ PDF + AI နဲ့ မေးခွန်း ${built.size} ပုဒ်လုံး ဖြေပြီးပါပြီ"
+                        } else {
+                            statusText = "⚡ PDF Database နဲ့ တိုက်စစ်နေပါတယ်..."
+                            val solved = withContext(Dispatchers.IO) {
+                                pdfDb.solveMcqBatch(selectedSubject, questionInput)
+                            }
+                            results = solved
+                            statusText = if (useAi && !aiReady) {
+                                "✅ PDF နဲ့ ${solved.size} ပုဒ် စစ်ပြီး (AI ဖွင့်ရန် Settings → Select .gguf Model)"
+                            } else {
+                                "✅ မေးခွန်း ${solved.size} ပုဒ်လုံး တိုက်စစ်ပြီးပါပြီ"
+                            }
                         }
-                        results = solved
-                        statusText = "✅ မေးခွန်း ${solved.size} ပုဒ်လုံး တိုက်စစ်ပြီးပါပြီ"
                         isBusy = false
                     }
                 },
@@ -253,14 +334,14 @@ fun McqSolverTab(
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(4.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(statusText, fontSize = 12.sp, color = Color(0xFFCBD5E1))
+            Text(statusText, fontSize = 11.sp, color = Color(0xFFCBD5E1), modifier = Modifier.weight(1f))
             if (results.isNotEmpty()) {
                 TextButton(onClick = {
                     val export = results.joinToString("\n") {
@@ -274,17 +355,14 @@ fun McqSolverTab(
             }
         }
 
-        Spacer(modifier = Modifier.height(4.dp))
-
-        // Spacious Results List (zero PDF clutter here!)
         LazyColumn(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             items(results) { r ->
                 val confColor = when {
-                    r.confidencePercent >= 75 -> Color(0xFF22C55E)
-                    r.confidencePercent >= 50 -> Color(0xFFFBBF24)
+                    r.confidencePercent >= 80 -> Color(0xFF22C55E)
+                    r.confidencePercent >= 55 -> Color(0xFFFBBF24)
                     else -> Color(0xFFF87171)
                 }
                 Card(
@@ -331,18 +409,21 @@ fun McqSolverTab(
 @Composable
 fun AiChatTab(
     pdfDb: PdfDatabase,
+    localAi: LocalAiEngine,
     subjects: List<String>,
     selectedSubject: String,
     onSubjectChange: (String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val aiReady by localAi.isReady.collectAsState()
     var message by remember { mutableStateOf("") }
+    var isThinking by remember { mutableStateOf(false) }
     var history by remember {
         mutableStateOf(
             listOf(
                 ChatMsg(
                     isUser = false,
-                    text = "မင်္ဂလာပါ! ပြင်ပမေးခွန်းနဲ့ PDF ထဲက အကြောင်းအရာတွေကို ဒီမှာ လွတ်လပ်စွာ မေးနိုင်ပါတယ်။\n(v3.1 မှာ Offline LLM မော်ဒယ် ချိတ်ဆက်ပြီးရင် AI ကိုယ်တိုင် အပြည့်အစုံ တွက်ချက်ရှင်းပြပေးပါမယ်။)"
+                    text = "မင်္ဂလာပါ! ပြင်ပမေးခွန်းနဲ့ PDF ထဲက အကြောင်းအရာတွေကို လွတ်လပ်စွာ မေးနိုင်ပါတယ်။ Settings → Select .gguf Model ကနေ Qwen 3.5 4B / Gemma 4 E4B ကို ချိတ်ဆက်ပြီး သုံးပါ။"
                 )
             )
         )
@@ -392,7 +473,11 @@ fun AiChatTab(
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        if (isThinking) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -408,30 +493,35 @@ fun AiChatTab(
                 singleLine = true
             )
             Button(
+                enabled = !isThinking,
                 onClick = {
                     val q = message.trim()
                     if (q.isEmpty()) return@Button
                     message = ""
                     history = history + ChatMsg(isUser = true, text = q)
                     scope.launch {
+                        isThinking = true
                         val hits = withContext(Dispatchers.IO) {
-                            pdfDb.search(selectedSubject, q, limit = 3)
+                            pdfDb.search(selectedSubject, q, limit = 2)
                         }
-                        val reply = if (hits.isEmpty()) {
-                            ChatMsg(
-                                isUser = false,
-                                text = "PDF ထဲမှာ တိုက်ရိုက်မတွေ့ပါ။ v3.1 Offline AI Model ချိတ်ဆက်ပြီးပါက ပြင်ပမေးခွန်းအဖြစ် အပြည့်အစုံ ဖြေပေးပါမည်။",
-                                meta = "Subject: $selectedSubject"
-                            )
-                        } else {
+                        val reply = if (aiReady) {
+                            val pdfCtx = hits.joinToString("\n") { "[${it.fileName} p.${it.page}] ${it.snippet}" }
+                            val prompt = if (pdfCtx.isNotBlank()) {
+                                "Reference notes:\n$pdfCtx\n\nAnswer clearly and accurately:\n$q"
+                            } else {
+                                "Answer clearly and accurately:\n$q"
+                            }
+                            val ans = localAi.ask(prompt)
+                            val meta = if (hits.isNotEmpty()) "[PDF + AI] ${hits.first().fileName} (p.${hits.first().page})" else "[AI]"
+                            ChatMsg(isUser = false, text = ans, meta = meta)
+                        } else if (hits.isNotEmpty()) {
                             val top = hits.first()
-                            ChatMsg(
-                                isUser = false,
-                                text = top.snippet,
-                                meta = "[PDF] ${top.subject} • ${top.fileName} (p.${top.page})"
-                            )
+                            ChatMsg(isUser = false, text = top.snippet, meta = "[PDF] ${top.fileName} (p.${top.page})")
+                        } else {
+                            ChatMsg(isUser = false, text = "Settings → Select .gguf Model မှာ မော်ဒယ်အရင် ရွေးပေးပါဗျာ။")
                         }
                         history = history + reply
+                        isThinking = false
                     }
                 },
                 shape = RoundedCornerShape(12.dp),
@@ -577,9 +667,21 @@ fun DatabaseManagerTab(
 }
 
 @Composable
-fun SettingsTab(pdfDb: PdfDatabase, onOpenDatabase: () -> Unit) {
+fun SettingsTab(pdfDb: PdfDatabase, localAi: LocalAiEngine, onOpenDatabase: () -> Unit) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val aiStatus by localAi.status.collectAsState()
+    val aiLoading by localAi.isLoading.collectAsState()
     var info by remember { mutableStateOf("Loading...") }
+
+    val modelPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val name = getDisplayFileName(context, uri)
+            localAi.saveAndLoadModel(uri, name)
+        }
+    }
 
     LaunchedEffect(Unit) {
         val (f, p) = withContext(Dispatchers.IO) {
@@ -597,26 +699,40 @@ fun SettingsTab(pdfDb: PdfDatabase, onOpenDatabase: () -> Unit) {
         Text("Settings", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
 
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("OfflineStudyAI v3.0", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
-                Text(info, fontSize = 13.sp, color = Color(0xFFCBD5E1))
-                Text("Mode: 100% Offline (No Internet Permission)", fontSize = 12.sp, color = Color(0xFF6EE7B7))
-                Spacer(modifier = Modifier.height(6.dp))
-                Button(onClick = onOpenDatabase, modifier = Modifier.fillMaxWidth()) {
-                    Text("📚 PDF Database စီမံခန့်ခွဲမည်")
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("🤖 Offline AI Model (.gguf)", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
+                Text(aiStatus, fontSize = 13.sp, color = Color(0xFF6EE7B7))
+                if (aiLoading) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                Button(
+                    onClick = { modelPicker.launch(arrayOf("*/*")) },
+                    enabled = !aiLoading,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("📂 Select .gguf Model (Qwen 3.5 / Gemma 4)")
+                }
+                if (localAi.savedModelUri().isNotBlank()) {
+                    OutlinedButton(
+                        onClick = { localAi.loadSavedModel() },
+                        enabled = !aiLoading,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("🔄 Reload Saved Model")
+                    }
                 }
             }
         }
 
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Offline AI Engine (v3.1 အဆင့်)", fontWeight = FontWeight.Bold, color = Color.White)
-                Text(
-                    "Gemma 4 E2B/E4B သို့မဟုတ် Qwen3 4B မော်ဒယ်ကို ချိတ်ဆက်ပြီး NOT မေးခွန်းများ၊ သွယ်ဝိုက်မေးခွန်းများနှင့် တွက်စာများကို လုံးဝနီးပါး မှန်ကန်အောင် ဖြေရှင်းရန် ပြင်ဆင်ထားပါသည်။",
-                    fontSize = 13.sp,
-                    color = Color(0xFFCBD5E1),
-                    lineHeight = 19.sp
-                )
+                Text("OfflineStudyAI v3.1", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
+                Text(info, fontSize = 13.sp, color = Color(0xFFCBD5E1))
+                Text("Mode: 100% Offline (No Internet Permission)", fontSize = 12.sp, color = Color(0xFF6EE7B7))
+                Spacer(modifier = Modifier.height(4.dp))
+                Button(onClick = onOpenDatabase, modifier = Modifier.fillMaxWidth()) {
+                    Text("📚 PDF Database စီမံခန့်ခွဲမည်")
+                }
             }
         }
 
