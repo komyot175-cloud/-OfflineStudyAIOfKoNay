@@ -52,4 +52,5 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("io.github.ljcamargo:llamacpp-kotlin:0.5.3")
 }
