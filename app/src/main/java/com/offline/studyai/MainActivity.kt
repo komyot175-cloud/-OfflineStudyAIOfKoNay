@@ -385,7 +385,7 @@ fun McqSolverTab(
                                 db.solveMcqBatch(inputText, selectedSubject)
                             }
                             results = solved
-                            statusText = if (useAiMode && !localAi.isReady) {
+                            statusText = if (useAiMode && aiReady) {
                                 "✅ PDF checked ${solved.size} (Load .gguf in Settings for AI)"
                             } else {
                                 "✅ PDF checked ${solved.size} question(s)"
