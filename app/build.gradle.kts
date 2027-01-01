@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.offline.studyai"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.offline.studyai"
