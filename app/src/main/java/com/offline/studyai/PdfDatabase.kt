@@ -247,8 +247,12 @@ class PdfDatabase(private val context: Context) :
         val text = rawInput.trim()
         if (text.isEmpty()) return emptyList()
 
-        // Match 1., 1), Q1., Q1:, Question 1. etc.
-        val qStartRegex = Regex("(?m)(?:^|\\n)\\s*(?:Question\\s+|Q\\s*)?(\\d{1,3})\\s*[.):\\-]\\s+")
+        // Match 1., 1), Q1., Q1:, Question 1. etc
+       
+    
+       
+    
+        val qStartRegex = Regex("(?:^|\\n|(?<=[.?!])\\s+)(?:Question\\s+|Q\\s*)?(\\d{1,3})\\s*[.):\\-]\\s+(?=[A-Z\"'._\\u1000-\\u109F])")
         val matches = qStartRegex.findAll(text).toList()
 
         if (matches.isEmpty()) {
