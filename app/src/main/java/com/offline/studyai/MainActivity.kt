@@ -190,7 +190,6 @@ fun McqSolverTab(
 
     val aiReady by localAi.isReady.collectAsState()
 
-
     val copyToClipboard: (String, String) -> Unit = { label, text ->
         val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cb.setPrimaryClip(ClipData.newPlainText(label, text))
@@ -334,7 +333,7 @@ fun McqSolverTab(
                     expandedIds = emptySet()
                     scope.launch {
                         val mcqs = withContext(Dispatchers.Default) { db.parseMcqs(inputText) }
-                        if (useAiMode && localAi.isReady) {
+                        if (useAiMode && aiReady) {
                             val out = mutableListOf<SolvedMcqResult>()
                             for ((idx, mcq) in mcqs.withIndex()) {
                                 statusText = "🤖 AI solving ${idx + 1}/${mcqs.size}..."
@@ -385,13 +384,12 @@ fun McqSolverTab(
                                 db.solveMcqBatch(inputText, selectedSubject)
                             }
                             results = solved
-                            statusText = if (useAiMode && aiReady) {
+                            statusText = if (useAiMode && !aiReady) {
                                 "✅ PDF checked ${solved.size} (Load .gguf in Settings for AI)"
                             } else {
                                 "✅ PDF checked ${solved.size} question(s)"
                             }
                         }
-                        // Smart auto-collapse: keep expanded only when 1–3 questions
                         inputExpanded = false
                         expandedIds = if (results.size <= 3) {
                             results.map { "${it.number}_${it.questionPreview}" }.toSet()
@@ -472,7 +470,7 @@ fun McqSolverTab(
             }
         }
 
-        // Filter chips when results exist
+        // Filter chips
         if (results.isNotEmpty() || savedBookmarks.isNotEmpty()) {
             Spacer(Modifier.height(4.dp))
             Row(
@@ -494,7 +492,7 @@ fun McqSolverTab(
 
         Spacer(Modifier.height(6.dp))
 
-        // Results List — Compact 1-line rows (8–12 visible at once!) with Tap-to-Expand
+        // Compact 1-line rows (8–12 visible at once!) with Tap-to-Expand
         LazyColumn(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -592,6 +590,7 @@ fun McqSolverTab(
 @Composable
 fun AiChatTab(db: PdfDatabase, localAi: LocalAiEngine) {
     val scope = rememberCoroutineScope()
+    val aiReady by localAi.isReady.collectAsState()
     var input by remember { mutableStateOf("") }
     var messages by remember {
         mutableStateOf(
@@ -604,7 +603,6 @@ fun AiChatTab(db: PdfDatabase, localAi: LocalAiEngine) {
         )
     }
     var busy by remember { mutableStateOf(false) }
-val aiReady by localAi.isReady.collectAsState()
 
     Column(
         modifier = Modifier
@@ -613,8 +611,8 @@ val aiReady by localAi.isReady.collectAsState()
     ) {
         Text("AI Tutor Chat", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         Text(
-            if (localAi.isReady) "🤖 AI Ready (Offline RAG)" else "PDF Search Fallback (Load .gguf in Settings)",
-            color = if (localAi.isReady) AccentGreen else TextMuted,
+            if (aiReady) "🤖 AI Ready (Offline RAG)" else "PDF Search Fallback (Load .gguf in Settings)",
+            color = if (aiReady) AccentGreen else TextMuted,
             fontSize = 12.sp
         )
         Spacer(Modifier.height(10.dp))
@@ -667,7 +665,7 @@ val aiReady by localAi.isReady.collectAsState()
                     scope.launch {
                         val hits = withContext(Dispatchers.IO) { db.search(q, "All", limit = 2) }
                         val ref = hits.joinToString("\n") { "[${it.fileName} p.${it.pageNumber}] ${it.snippet}" }
-                        val reply = if (localAi.isReady) {
+                        val reply = if (aiReady) {
                             val prompt = if (ref.isNotBlank()) {
                                 "Answer clearly using these notes if relevant:\n$ref\n\nQuestion: $q"
                             } else {
@@ -678,7 +676,7 @@ val aiReady by localAi.isReady.collectAsState()
                             hits.firstOrNull()?.snippet ?: "No matching PDF passage found. Load a .gguf model in Settings."
                         }
                         val src = hits.firstOrNull()?.let { "[PDF] ${it.fileName} (p.${it.pageNumber})" }
-                            ?: if (localAi.isReady) "[Offline AI]" else ""
+                            ?: if (aiReady) "[Offline AI]" else ""
                         messages = messages + ChatMsg("ai", reply, src)
                         busy = false
                     }
@@ -851,9 +849,9 @@ fun SettingsTab(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val aiReady by localAi.isReady.collectAsState()
+    val aiStatus by localAi.status.collectAsState()
     var showUnlockDialog by remember { mutableStateOf(false) }
-val aiReady by localAi.isReady.collectAsState()
-val aiStatus by localAi.status.collectAsState()
 
     val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -865,8 +863,7 @@ val aiStatus by localAi.status.collectAsState()
         } catch (_: Exception) {
         }
         val name = getDisplayName(context, uri)
-localAi.saveAndLoadModel(uri, name)
-
+        localAi.saveAndLoadModel(uri, name)
     }
 
     val exportDbLauncher = rememberLauncherForActivityResult(
@@ -897,8 +894,8 @@ localAi.saveAndLoadModel(uri, name)
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("🤖 Offline AI Model (.gguf)", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    localAi.status,
-                    color = if (localAi.isReady) AccentGreen else TextMuted,
+                    aiStatus,
+                    color = if (aiReady) AccentGreen else TextMuted,
                     fontSize = 13.sp
                 )
                 Button(
@@ -915,7 +912,7 @@ localAi.saveAndLoadModel(uri, name)
                     )
                 }
                 OutlinedButton(
-                    onClick = { scope.launch { localAi.reloadSavedModel() } },
+                    onClick = { localAi.loadSavedModel() },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp)
                 ) {
@@ -948,7 +945,7 @@ localAi.saveAndLoadModel(uri, name)
             }
         }
 
-        // Permanent Lock Card (replaces dangerous Delete All button)
+        // Permanent Lock Card
         Surface(color = CardDark, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
