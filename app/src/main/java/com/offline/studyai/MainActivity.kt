@@ -852,6 +852,8 @@ fun SettingsTab(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var showUnlockDialog by remember { mutableStateOf(false) }
+val aiReady by localAi.isReady.collectAsState()
+val aiStatus by localAi.status.collectAsState()
 
     val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
