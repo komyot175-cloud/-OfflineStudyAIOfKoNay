@@ -1,102 +1,128 @@
 package com.offline.studyai
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-data class ChatMsg(val isUser: Boolean, val text: String, val meta: String = "")
+private val BgDark = Color(0xFF0E1420)
+private val CardDark = Color(0xFF182235)
+private val AccentGreen = Color(0xFF16C172)
+private val AccentBlue = Color(0xFF3B82F6)
+private val AccentAmber = Color(0xFFF59E0B)
+private val TextMuted = Color(0xFF94A3B8)
+
+private val SUBJECTS = listOf("All", "Chemistry", "Math", "Physics", "Biology", "English")
+private val IMPORT_SUBJECTS = listOf("Chemistry", "Math", "Physics", "Biology", "English")
+
+data class ChatMsg(val role: String, val text: String, val source: String = "")
 
 class MainActivity : ComponentActivity() {
-    private lateinit var pdfDb: PdfDatabase
-    private lateinit var localAi: LocalAiEngine
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        pdfDb = PdfDatabase(this)
-        localAi = LocalAiEngine(this)
-        localAi.loadSavedModel()
-
         setContent {
-            MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = Color(0xFF3B82F6),
-                    secondary = Color(0xFF10B981),
-                    background = Color(0xFF0F172A),
-                    surface = Color(0xFF1E293B),
-                    onPrimary = Color.White,
-                    onBackground = Color(0xFFF1F5F9),
-                    onSurface = Color(0xFFF1F5F9)
-                )
-            ) {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background
-                ) {
-                    OfflineStudyRoot(pdfDb, localAi)
-                }
+            MaterialTheme(colorScheme = darkColorScheme(background = BgDark, surface = CardDark)) {
+                OfflineStudyApp()
             }
         }
     }
 }
 
 @Composable
-fun OfflineStudyRoot(pdfDb: PdfDatabase, localAi: LocalAiEngine) {
-    var currentTab by remember { mutableIntStateOf(0) }
-    var selectedSubject by remember { mutableStateOf("All") }
-    val subjects = listOf("All", "Chemistry", "Math", "Physics", "Biology", "English")
+fun OfflineStudyApp() {
+    val context = LocalContext.current
+    val db = remember { PdfDatabase(context) }
+    val localAi = remember { LocalAiEngine(context) }
+    val prefs = remember { context.getSharedPreferences("offline_studyai_prefs", Context.MODE_PRIVATE) }
+
+    var activeTab by remember { mutableIntStateOf(0) } // 0 MCQ | 1 AI Chat | 2 Database | 3 Settings
+    var fileCount by remember { mutableIntStateOf(db.fileCount()) }
+    var totalPages by remember { mutableIntStateOf(db.totalPages()) }
+    var files by remember { mutableStateOf(db.listFiles()) }
+    var dbLocked by remember { mutableStateOf(prefs.getBoolean("db_locked", true)) }
+    var savedBookmarks by remember {
+        mutableStateOf(prefs.getStringSet("bookmarks", emptySet())?.toSet() ?: emptySet())
+    }
+
+    val refreshDb = {
+        fileCount = db.fileCount()
+        totalPages = db.totalPages()
+        files = db.listFiles()
+    }
+
+    val toggleDbLock: (Boolean) -> Unit = { locked ->
+        dbLocked = locked
+        prefs.edit().putBoolean("db_locked", locked).apply()
+    }
+
+    val toggleBookmark: (SolvedMcqResult) -> Unit = { res ->
+        val key = "${res.number}. ${res.chosenLetter}. ${res.chosenText} — ${res.questionPreview}"
+        val next = if (savedBookmarks.contains(key)) savedBookmarks - key else savedBookmarks + key
+        savedBookmarks = next
+        prefs.edit().putStringSet("bookmarks", next).apply()
+    }
+
+    val isBookmarked: (SolvedMcqResult) -> Boolean = { res ->
+        val key = "${res.number}. ${res.chosenLetter}. ${res.chosenText} — ${res.questionPreview}"
+        savedBookmarks.contains(key)
+    }
 
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = BgDark,
         bottomBar = {
-            NavigationBar(containerColor = Color(0xFF1E293B)) {
+            NavigationBar(containerColor = Color(0xFF131B2B)) {
                 NavigationBarItem(
-                    selected = currentTab == 0,
-                    onClick = { currentTab = 0 },
+                    selected = activeTab == 0,
+                    onClick = { activeTab = 0 },
                     icon = { Text("📝", fontSize = 18.sp) },
-                    label = { Text("MCQ", fontSize = 11.sp) }
+                    label = { Text("MCQ") }
                 )
                 NavigationBarItem(
-                    selected = currentTab == 1,
-                    onClick = { currentTab = 1 },
+                    selected = activeTab == 1,
+                    onClick = { activeTab = 1 },
                     icon = { Text("💬", fontSize = 18.sp) },
-                    label = { Text("AI Chat", fontSize = 11.sp) }
+                    label = { Text("AI Chat") }
                 )
                 NavigationBarItem(
-                    selected = currentTab == 2,
-                    onClick = { currentTab = 2 },
+                    selected = activeTab == 2,
+                    onClick = { activeTab = 2 },
                     icon = { Text("📚", fontSize = 18.sp) },
-                    label = { Text("Database", fontSize = 11.sp) }
+                    label = { Text("Database") }
                 )
                 NavigationBarItem(
-                    selected = currentTab == 3,
-                    onClick = { currentTab = 3 },
+                    selected = activeTab == 3,
+                    onClick = { activeTab = 3 },
                     icon = { Text("⚙️", fontSize = 18.sp) },
-                    label = { Text("Settings", fontSize = 11.sp) }
+                    label = { Text("Settings") }
                 )
             }
         }
@@ -105,12 +131,35 @@ fun OfflineStudyRoot(pdfDb: PdfDatabase, localAi: LocalAiEngine) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .background(BgDark)
         ) {
-            when (currentTab) {
-                0 -> McqSolverTab(pdfDb, localAi, subjects, selectedSubject, { selectedSubject = it }, { currentTab = 3 })
-                1 -> AiChatTab(pdfDb, localAi, subjects, selectedSubject) { selectedSubject = it }
-                2 -> DatabaseManagerTab(pdfDb, subjects, selectedSubject) { selectedSubject = it }
-                3 -> SettingsTab(pdfDb, localAi) { currentTab = 2 }
+            when (activeTab) {
+                0 -> McqSolverTab(
+                    db = db,
+                    localAi = localAi,
+                    fileCount = fileCount,
+                    totalPages = totalPages,
+                    savedBookmarks = savedBookmarks,
+                    isBookmarked = isBookmarked,
+                    onToggleBookmark = toggleBookmark
+                )
+                1 -> AiChatTab(db = db, localAi = localAi)
+                2 -> DatabaseManagerTab(
+                    db = db,
+                    files = files,
+                    dbLocked = dbLocked,
+                    onRefresh = refreshDb
+                )
+                3 -> SettingsTab(
+                    db = db,
+                    localAi = localAi,
+                    fileCount = fileCount,
+                    totalPages = totalPages,
+                    dbLocked = dbLocked,
+                    onToggleLock = toggleDbLock,
+                    onOpenDatabase = { activeTab = 2 },
+                    onRefreshDb = refreshDb
+                )
             }
         }
     }
@@ -118,287 +167,420 @@ fun OfflineStudyRoot(pdfDb: PdfDatabase, localAi: LocalAiEngine) {
 
 @Composable
 fun McqSolverTab(
-    pdfDb: PdfDatabase,
+    db: PdfDatabase,
     localAi: LocalAiEngine,
-    subjects: List<String>,
-    selectedSubject: String,
-    onSubjectChange: (String) -> Unit,
-    onOpenSettings: () -> Unit
+    fileCount: Int,
+    totalPages: Int,
+    savedBookmarks: Set<String>,
+    isBookmarked: (SolvedMcqResult) -> Boolean,
+    onToggleBookmark: (SolvedMcqResult) -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboardManager.current
-    val aiReady by localAi.isReady.collectAsState()
 
-    var useAi by remember { mutableStateOf(true) }
-    var questionInput by remember { mutableStateOf("") }
-    var statusText by remember { mutableStateOf("အသင့်ဖြစ်ပါပြီ (100% Offline)") }
-    var isBusy by remember { mutableStateOf(false) }
-    var results by remember { mutableStateOf(emptyList<SolvedMcqResult>()) }
-    var dbStats by remember { mutableStateOf("") }
+    var selectedSubject by remember { mutableStateOf("All") }
+    var useAiMode by remember { mutableStateOf(true) }
+    var inputText by remember { mutableStateOf("") }
+    var inputExpanded by remember { mutableStateOf(true) }
+    var results by remember { mutableStateOf<List<SolvedMcqResult>>(emptyList()) }
+    var filterMode by remember { mutableStateOf("All") } // All | Low% | AI | PDF | Saved
+    var expandedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var statusText by remember { mutableStateOf("Ready (100% Offline)") }
+    var isSolving by remember { mutableStateOf(false) }
 
-    LaunchedEffect(selectedSubject) {
-        val (fileCount, pageCount) = withContext(Dispatchers.IO) {
-            pdfDb.listFiles(selectedSubject).size to pdfDb.totalPages(selectedSubject)
+    val aiReady = localAi.isReady
+
+    val copyToClipboard: (String, String) -> Unit = { label, text ->
+        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cb.setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(context, "$label copied", Toast.LENGTH_SHORT).show()
+    }
+
+    val filteredResults = remember(results, filterMode) {
+        when (filterMode) {
+            "Low%" -> results.filter { it.confidencePercent < 70 }
+            "AI" -> results.filter { it.isAiVerified }
+            "PDF" -> results.filter { !it.isAiVerified }
+            else -> results
         }
-        dbStats = "$fileCount PDF • $pageCount စာမျက်နှာ"
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
+        // Header
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = onOpenSettings, contentPadding = PaddingValues(0.dp)) {
-                    Text("☰", fontSize = 22.sp, color = Color.White)
-                }
-                Spacer(modifier = Modifier.width(4.dp))
-                Column {
-                    Text("OfflineStudyAI v3.1", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                    Text(dbStats, fontSize = 11.sp, color = Color(0xFF94A3B8))
-                }
+            Column {
+                Text(
+                    "OfflineStudyAI v3.2",
+                    color = Color.White,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "$fileCount PDF • $totalPages pages",
+                    color = TextMuted,
+                    fontSize = 12.sp
+                )
             }
             Surface(
-                color = if (aiReady) Color(0xFF065F46) else Color(0xFF334155),
-                shape = RoundedCornerShape(8.dp)
+                color = if (aiReady) AccentGreen.copy(alpha = 0.2f) else CardDark,
+                shape = RoundedCornerShape(12.dp)
             ) {
                 Text(
                     if (aiReady) "🤖 AI Ready" else "PDF Only",
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    fontSize = 11.sp,
-                    color = if (aiReady) Color(0xFF6EE7B7) else Color(0xFFCBD5E1),
-                    fontWeight = FontWeight.Bold
+                    color = if (aiReady) AccentGreen else TextMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(Modifier.height(8.dp))
 
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(subjects) { subject ->
-                FilterChip(
-                    selected = selectedSubject == subject,
-                    onClick = { onSubjectChange(subject) },
-                    label = { Text(subject, fontSize = 12.sp) }
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-
+        // Subject chips
         Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            SUBJECTS.forEach { subj ->
+                FilterChip(
+                    selected = selectedSubject == subj,
+                    onClick = { selectedSubject = subj },
+                    label = { Text(subj, fontSize = 12.sp) }
+                )
+            }
+        }
+
+        // Mode toggle
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
-                selected = useAi,
-                onClick = { useAi = true },
+                selected = useAiMode,
+                onClick = { useAiMode = true },
                 label = { Text("🤖 PDF + AI", fontSize = 12.sp) }
             )
             FilterChip(
-                selected = !useAi,
-                onClick = { useAi = false },
-                label = { Text("⚡ PDF မြန်ဆန်", fontSize = 12.sp) }
+                selected = !useAiMode,
+                onClick = { useAiMode = false },
+                label = { Text("⚡ PDF Fast", fontSize = 12.sp) }
             )
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(Modifier.height(6.dp))
 
-        OutlinedTextField(
-            value = questionInput,
-            onValueChange = { questionInput = it },
-            placeholder = {
-                Text(
-                    "MCQ 1 ပုဒ်မှ 100 ပုဒ်အထိ ထည့်ပါ...\nQ1. ... A. ... B. ... C. ... D. ...",
-                    fontSize = 13.sp,
-                    color = Color(0xFF64748B)
-                )
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 120.dp, max = 185.dp),
-            shape = RoundedCornerShape(12.dp)
-        )
+        // Auto-collapsible Input Box
+        if (inputExpanded || results.isEmpty()) {
+            OutlinedTextField(
+                value = inputText,
+                onValueChange = { inputText = it },
+                placeholder = {
+                    Text(
+                        "Paste 1 to 100 MCQs...\n1. Question... A. ... B. ... C. ... D. ...",
+                        color = TextMuted,
+                        fontSize = 13.sp
+                    )
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(145.dp),
+                shape = RoundedCornerShape(12.dp)
+            )
+        } else {
+            Surface(
+                color = CardDark,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { inputExpanded = true }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "📝 Edit Questions (${results.size} parsed)",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text("Expand ▼", color = AccentBlue, fontSize = 12.sp)
+                }
+            }
+        }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(Modifier.height(8.dp))
 
+        // Action buttons
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Button(
                 onClick = {
-                    if (questionInput.isBlank()) {
-                        statusText = "⚠️ မေးခွန်းအရင် ထည့်ပါ"
-                        return@Button
-                    }
+                    if (inputText.isBlank() || isSolving) return@Button
+                    isSolving = true
+                    filterMode = "All"
+                    expandedIds = emptySet()
                     scope.launch {
-                        isBusy = true
-                        results = emptyList()
-                        val mcqs = withContext(Dispatchers.IO) { pdfDb.parseMcqs(questionInput) }
-
-                        if (useAi && aiReady) {
-                            val built = mutableListOf<SolvedMcqResult>()
+                        val mcqs = withContext(Dispatchers.Default) { db.parseMcqs(inputText) }
+                        if (useAiMode && localAi.isReady) {
+                            val out = mutableListOf<SolvedMcqResult>()
                             for ((idx, mcq) in mcqs.withIndex()) {
-                                statusText = "🤖 AI စစ်ဆေးနေပါတယ် (${idx + 1}/${mcqs.size})..."
+                                statusText = "🤖 AI solving ${idx + 1}/${mcqs.size}..."
                                 val hits = withContext(Dispatchers.IO) {
-                                    pdfDb.search(selectedSubject, mcq.questionText, limit = 2)
+                                    db.search(mcq.questionText, selectedSubject, limit = 2)
                                 }
-                                val contextText = hits.joinToString("\n") {
-                                    "[${it.fileName} p.${it.page}] ${it.snippet}"
+                                val contextStr = hits.joinToString("\n") {
+                                    "[${it.fileName} p.${it.pageNumber}] ${it.snippet}"
                                 }
-                                val optsText = mcq.options.entries.joinToString(" ") {
-                                    "${it.key}. ${it.value}"
-                                }
+                                val optsStr = mcq.options.entries.joinToString("\n") { "${it.key}. ${it.value}" }
                                 val prompt = buildString {
-                                    appendLine("You are a strict exam answer verifier.")
-                                    appendLine("Reference PDF notes:")
-                                    appendLine(if (contextText.isBlank()) "(none)" else contextText)
-                                    appendLine()
+                                    appendLine("You are an expert exam tutor. Answer the MCQ carefully (watch for NOT, EXCEPT, indirect wording, and calculations).")
+                                    if (contextStr.isNotBlank()) {
+                                        appendLine("Reference PDF notes:\n$contextStr")
+                                    }
                                     appendLine("Question ${mcq.number}: ${mcq.questionText}")
-                                    appendLine("Options: $optsText")
-                                    appendLine()
-                                    appendLine("Read carefully for words like NOT/EXCEPT/FALSE. Reply ONLY in one short line:")
-                                    appendLine("ANSWER: <letter> | REASON: <brief proof>")
+                                    if (optsStr.isNotBlank()) appendLine(optsStr)
+                                    appendLine("Reply strictly in ONE line: ANSWER: <A/B/C/D> | REASON: <brief proof>")
                                 }
-                                val raw = localAi.ask(prompt)
-                                val letterMatch = Regex("ANSWER:\\s*([A-Da-d])", RegexOption.IGNORE_CASE).find(raw)
-                                    ?: Regex("\\b([A-Da-d])\\b").find(raw)
-                                val chosenLetter = letterMatch?.groupValues?.get(1)?.uppercase() ?: "?"
-                                val chosenText = mcq.options[chosenLetter] ?: raw.take(60)
-                                val reasonPart = raw.substringAfter("REASON:", raw).trim().take(180)
-                                val src = if (hits.isNotEmpty()) {
-                                    "[PDF + AI] ${hits.first().fileName} (p.${hits.first().page})"
-                                } else {
-                                    "[AI Calculated]"
-                                }
-                                built.add(
+                                val aiReply = localAi.ask(prompt)
+                                val ansLetter = Regex("ANSWER\\s*:\\s*\\(?([A-D])\\)?", RegexOption.IGNORE_CASE)
+                                    .find(aiReply)?.groupValues?.get(1)?.uppercase()
+                                    ?: Regex("\\b([A-D])\\b").find(aiReply)?.groupValues?.get(1) ?: "?"
+                                val reason = Regex("REASON\\s*:\\s*(.+)", RegexOption.IGNORE_CASE)
+                                    .find(aiReply)?.groupValues?.get(1)?.trim()
+                                    ?: aiReply.trim()
+                                val src = hits.firstOrNull()?.let {
+                                    "[AI + PDF] ${it.subject} • ${it.fileName} (p.${it.pageNumber})"
+                                } ?: "[AI Reasoning]"
+                                out.add(
                                     SolvedMcqResult(
                                         number = mcq.number,
                                         questionPreview = mcq.questionText.take(100),
-                                        chosenLetter = chosenLetter,
-                                        chosenText = chosenText,
-                                        confidencePercent = if (hits.isNotEmpty()) 94 else 85,
-                                        explanation = reasonPart,
-                                        sourceInfo = src
+                                        chosenLetter = ansLetter,
+                                        chosenText = mcq.options[ansLetter].orEmpty(),
+                                        confidencePercent = if (ansLetter in listOf("A", "B", "C", "D")) 92 else 45,
+                                        explanation = reason,
+                                        sourceInfo = src,
+                                        isAiVerified = true
                                     )
                                 )
-                                results = built.toList()
+                                results = out.toList()
                             }
-                            statusText = "✅ PDF + AI နဲ့ မေးခွန်း ${built.size} ပုဒ်လုံး ဖြေပြီးပါပြီ"
+                            statusText = "✅ AI verified ${out.size} question(s)"
                         } else {
-                            statusText = "⚡ PDF Database နဲ့ တိုက်စစ်နေပါတယ်..."
+                            statusText = "Searching PDFs..."
                             val solved = withContext(Dispatchers.IO) {
-                                pdfDb.solveMcqBatch(selectedSubject, questionInput)
+                                db.solveMcqBatch(inputText, selectedSubject)
                             }
                             results = solved
-                            statusText = if (useAi && !aiReady) {
-                                "✅ PDF နဲ့ ${solved.size} ပုဒ် စစ်ပြီး (AI ဖွင့်ရန် Settings → Select .gguf Model)"
+                            statusText = if (useAiMode && !localAi.isReady) {
+                                "✅ PDF checked ${solved.size} (Load .gguf in Settings for AI)"
                             } else {
-                                "✅ မေးခွန်း ${solved.size} ပုဒ်လုံး တိုက်စစ်ပြီးပါပြီ"
+                                "✅ PDF checked ${solved.size} question(s)"
                             }
                         }
-                        isBusy = false
+                        // Smart auto-collapse: keep expanded only when 1–3 questions
+                        inputExpanded = false
+                        expandedIds = if (results.size <= 3) {
+                            results.map { "${it.number}_${it.questionPreview}" }.toSet()
+                        } else {
+                            emptySet()
+                        }
+                        isSolving = false
                     }
                 },
-                enabled = !isBusy,
                 modifier = Modifier
                     .weight(1f)
                     .height(48.dp),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+                colors = ButtonDefaults.buttonColors(containerColor = AccentGreen),
+                shape = RoundedCornerShape(12.dp)
             ) {
-                Text("⚡ အဖြေမှန် တိုက်စစ်မည်", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text(
+                    if (isSolving) "Checking..." else "⚡ Verify Answers",
+                    color = Color.Black,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
             }
-
             OutlinedButton(
                 onClick = {
-                    questionInput = ""
+                    inputText = ""
                     results = emptyList()
-                    statusText = "ရှင်းလင်းပြီးပါပြီ"
+                    inputExpanded = true
+                    statusText = "Cleared"
                 },
                 modifier = Modifier.height(48.dp),
                 shape = RoundedCornerShape(12.dp)
             ) {
-                Text("ဖျက်", color = Color(0xFFF87171), fontWeight = FontWeight.Bold)
+                Text("Clear", color = Color(0xFFFCA5A5))
             }
         }
 
-        if (isBusy) {
-            Spacer(modifier = Modifier.height(6.dp))
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        }
+        Spacer(Modifier.height(6.dp))
 
-        Spacer(modifier = Modifier.height(4.dp))
-
+        // Status + Copy Key / Copy All
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(statusText, fontSize = 11.sp, color = Color(0xFFCBD5E1), modifier = Modifier.weight(1f))
+            Text(
+                statusText,
+                color = TextMuted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
             if (results.isNotEmpty()) {
-                TextButton(onClick = {
-                    val export = results.joinToString("\n") {
-                        "${it.number}. ${it.chosenLetter}) ${it.chosenText} (${it.confidencePercent}%)"
-                    }
-                    clipboard.setText(AnnotatedString(export))
-                    statusText = "📋 အဖြေအားလုံး Copy ကူးပြီးပါပြီ"
-                }) {
-                    Text("📋 Copy All", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "🔑 Key",
+                        color = AccentGreen,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable {
+                            val keyText = results.joinToString("  ") { "${it.number}.${it.chosenLetter}" }
+                            copyToClipboard("Answer Key", keyText)
+                        }
+                    )
+                    Text(
+                        "📋 Copy All",
+                        color = AccentBlue,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable {
+                            val allText = results.joinToString("\n\n") {
+                                "${it.number}. ${it.chosenLetter}. ${it.chosenText} (${it.confidencePercent}%)\n${it.explanation}\n${it.sourceInfo}"
+                            }
+                            copyToClipboard("MCQ Results", allText)
+                        }
+                    )
                 }
             }
         }
 
+        // Filter chips when results exist
+        if (results.isNotEmpty() || savedBookmarks.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf("All", "Low%", "AI", "PDF", "Saved").forEach { mode ->
+                    val label = if (mode == "Saved") "★ Saved (${savedBookmarks.size})" else mode
+                    FilterChip(
+                        selected = filterMode == mode,
+                        onClick = { filterMode = mode },
+                        label = { Text(label, fontSize = 11.sp) }
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        // Results List — Compact 1-line rows (8–12 visible at once!) with Tap-to-Expand
         LazyColumn(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            items(results) { r ->
-                val confColor = when {
-                    r.confidencePercent >= 80 -> Color(0xFF22C55E)
-                    r.confidencePercent >= 55 -> Color(0xFFFBBF24)
-                    else -> Color(0xFFF87171)
-                }
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "${r.number}. အဖြေမှန်: ${r.chosenLetter}. ${r.chosenText}",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp,
-                                color = Color.White,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = "${r.confidencePercent}%",
-                                fontWeight = FontWeight.Bold,
-                                color = confColor,
-                                fontSize = 14.sp
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(4.dp))
+            if (filterMode == "Saved") {
+                items(savedBookmarks.toList()) { item ->
+                    Surface(color = CardDark, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            text = "ရှင်းပြချက်: ${r.explanation}",
-                            fontSize = 12.sp,
-                            color = Color(0xFFCBD5E1),
-                            lineHeight = 17.sp
+                            "★ $item",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(10.dp)
                         )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(text = r.sourceInfo, fontSize = 11.sp, color = Color(0xFF60A5FA))
+                    }
+                }
+            } else {
+                items(filteredResults) { res ->
+                    val rowKey = "${res.number}_${res.questionPreview}"
+                    val isExpanded = expandedIds.contains(rowKey)
+                    val confColor = when {
+                        res.confidencePercent >= 80 -> AccentGreen
+                        res.confidencePercent >= 55 -> AccentAmber
+                        else -> Color(0xFFF87171)
+                    }
+                    Surface(
+                        color = CardDark,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                expandedIds = if (isExpanded) expandedIds - rowKey else expandedIds + rowKey
+                            }
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "${res.number}. ${res.chosenLetter}" +
+                                        if (res.chosenText.isNotBlank()) " • ${res.chosenText}" else "",
+                                    color = Color.White,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = if (isExpanded) 3 else 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    "${res.confidencePercent}%",
+                                    color = confColor,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    if (isBookmarked(res)) "★" else "☆",
+                                    color = if (isBookmarked(res)) AccentAmber else TextMuted,
+                                    fontSize = 16.sp,
+                                    modifier = Modifier.clickable { onToggleBookmark(res) }
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    if (isExpanded) "▲" else "▼",
+                                    color = TextMuted,
+                                    fontSize = 11.sp
+                                )
+                            }
+
+                            if (isExpanded) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    "Proof: ${res.explanation}",
+                                    color = Color(0xFFCBD5E1),
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    res.sourceInfo,
+                                    color = AccentBlue,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -407,127 +589,102 @@ fun McqSolverTab(
 }
 
 @Composable
-fun AiChatTab(
-    pdfDb: PdfDatabase,
-    localAi: LocalAiEngine,
-    subjects: List<String>,
-    selectedSubject: String,
-    onSubjectChange: (String) -> Unit
-) {
+fun AiChatTab(db: PdfDatabase, localAi: LocalAiEngine) {
     val scope = rememberCoroutineScope()
-    val aiReady by localAi.isReady.collectAsState()
-    var message by remember { mutableStateOf("") }
-    var isThinking by remember { mutableStateOf(false) }
-    var history by remember {
+    var input by remember { mutableStateOf("") }
+    var messages by remember {
         mutableStateOf(
             listOf(
                 ChatMsg(
-                    isUser = false,
-                    text = "မင်္ဂလာပါ! ပြင်ပမေးခွန်းနဲ့ PDF ထဲက အကြောင်းအရာတွေကို လွတ်လပ်စွာ မေးနိုင်ပါတယ်။ Settings → Select .gguf Model ကနေ Qwen 3.5 4B / Gemma 4 E4B ကို ချိတ်ဆက်ပြီး သုံးပါ။"
+                    "ai",
+                    "Ask any question — direct, indirect, calculations, or outside-PDF topics. Load a .gguf model in Settings for full AI reasoning."
                 )
             )
         )
     }
+    var busy by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp)
+            .padding(14.dp)
     ) {
-        Text("AI Tutor Chat (Offline)", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
-        Spacer(modifier = Modifier.height(6.dp))
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(subjects) { subject ->
-                FilterChip(
-                    selected = selectedSubject == subject,
-                    onClick = { onSubjectChange(subject) },
-                    label = { Text(subject, fontSize = 12.sp) }
-                )
-            }
-        }
-        Spacer(modifier = Modifier.height(8.dp))
+        Text("AI Tutor Chat", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text(
+            if (localAi.isReady) "🤖 AI Ready (Offline RAG)" else "PDF Search Fallback (Load .gguf in Settings)",
+            color = if (localAi.isReady) AccentGreen else TextMuted,
+            fontSize = 12.sp
+        )
+        Spacer(Modifier.height(10.dp))
 
         LazyColumn(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(history) { item ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = if (item.isUser) Arrangement.End else Arrangement.Start
+            items(messages) { msg ->
+                Surface(
+                    color = if (msg.role == "user") Color(0xFF1E3A5F) else CardDark,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Surface(
-                        color = if (item.isUser) Color(0xFF1D4ED8) else Color(0xFF1E293B),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.widthIn(max = 310.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(item.text, fontSize = 14.sp, lineHeight = 20.sp, color = Color.White)
-                            if (item.meta.isNotEmpty()) {
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(item.meta, fontSize = 11.sp, color = Color(0xFF93C5FD))
-                            }
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            if (msg.role == "user") "You" else "AI Tutor",
+                            color = if (msg.role == "user") AccentBlue else AccentGreen,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(msg.text, color = Color.White, fontSize = 13.sp, lineHeight = 19.sp)
+                        if (msg.source.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(msg.source, color = TextMuted, fontSize = 11.sp)
                         }
                     }
                 }
             }
         }
 
-        if (isThinking) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
-                value = message,
-                onValueChange = { message = it },
-                placeholder = { Text("မေးခွန်းရိုက်ထည့်ပါ...", fontSize = 13.sp) },
+                value = input,
+                onValueChange = { input = it },
+                placeholder = { Text("Ask anything...", color = TextMuted) },
                 modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(12.dp),
-                singleLine = true
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp)
             )
             Button(
-                enabled = !isThinking,
                 onClick = {
-                    val q = message.trim()
-                    if (q.isEmpty()) return@Button
-                    message = ""
-                    history = history + ChatMsg(isUser = true, text = q)
+                    val q = input.trim()
+                    if (q.isEmpty() || busy) return@Button
+                    input = ""
+                    busy = true
+                    messages = messages + ChatMsg("user", q)
                     scope.launch {
-                        isThinking = true
-                        val hits = withContext(Dispatchers.IO) {
-                            pdfDb.search(selectedSubject, q, limit = 2)
-                        }
-                        val reply = if (aiReady) {
-                            val pdfCtx = hits.joinToString("\n") { "[${it.fileName} p.${it.page}] ${it.snippet}" }
-                            val prompt = if (pdfCtx.isNotBlank()) {
-                                "Reference notes:\n$pdfCtx\n\nAnswer clearly and accurately:\n$q"
+                        val hits = withContext(Dispatchers.IO) { db.search(q, "All", limit = 2) }
+                        val ref = hits.joinToString("\n") { "[${it.fileName} p.${it.pageNumber}] ${it.snippet}" }
+                        val reply = if (localAi.isReady) {
+                            val prompt = if (ref.isNotBlank()) {
+                                "Answer clearly using these notes if relevant:\n$ref\n\nQuestion: $q"
                             } else {
-                                "Answer clearly and accurately:\n$q"
+                                "Answer clearly and concisely:\n$q"
                             }
-                            val ans = localAi.ask(prompt)
-                            val meta = if (hits.isNotEmpty()) "[PDF + AI] ${hits.first().fileName} (p.${hits.first().page})" else "[AI]"
-                            ChatMsg(isUser = false, text = ans, meta = meta)
-                        } else if (hits.isNotEmpty()) {
-                            val top = hits.first()
-                            ChatMsg(isUser = false, text = top.snippet, meta = "[PDF] ${top.fileName} (p.${top.page})")
+                            localAi.ask(prompt)
                         } else {
-                            ChatMsg(isUser = false, text = "Settings → Select .gguf Model မှာ မော်ဒယ်အရင် ရွေးပေးပါဗျာ။")
+                            hits.firstOrNull()?.snippet ?: "No matching PDF passage found. Load a .gguf model in Settings."
                         }
-                        history = history + reply
-                        isThinking = false
+                        val src = hits.firstOrNull()?.let { "[PDF] ${it.fileName} (p.${it.pageNumber})" }
+                            ?: if (localAi.isReady) "[Offline AI]" else ""
+                        messages = messages + ChatMsg("ai", reply, src)
+                        busy = false
                     }
                 },
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.height(52.dp)
+                colors = ButtonDefaults.buttonColors(containerColor = AccentGreen),
+                shape = RoundedCornerShape(12.dp)
             ) {
-                Text("ပို့")
+                Text(if (busy) "..." else "Send", color = Color.Black, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -535,130 +692,143 @@ fun AiChatTab(
 
 @Composable
 fun DatabaseManagerTab(
-    pdfDb: PdfDatabase,
-    subjects: List<String>,
-    selectedSubject: String,
-    onSubjectChange: (String) -> Unit
+    db: PdfDatabase,
+    files: List<PdfFileEntry>,
+    dbLocked: Boolean,
+    onRefresh: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var files by remember { mutableStateOf(emptyList<PdfFileSummary>()) }
-    var status by remember { mutableStateOf("Database ready") }
-    var isBusy by remember { mutableStateOf(false) }
+    var targetSubject by remember { mutableStateOf("Physics") }
+    var importStatus by remember { mutableStateOf("") }
 
-    fun refresh() {
-        scope.launch {
-            files = withContext(Dispatchers.IO) { pdfDb.listFiles(selectedSubject) }
-        }
-    }
-
-    LaunchedEffect(selectedSubject) { refresh() }
-
-    val pdfPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris: List<Uri> ->
+    val pdfPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        val target = if (selectedSubject == "All") "Chemistry" else selectedSubject
         scope.launch {
-            isBusy = true
             var added = 0
             var skipped = 0
+            var zeroPage = 0
             for (uri in uris) {
-                val name = getDisplayFileName(context, uri)
-                status = "Processing $name..."
-                try {
-                    val pages = withContext(Dispatchers.IO) { pdfDb.indexPdf(uri, target, name) }
-                    if (pages == -1) skipped++ else added++
-                } catch (t: Throwable) {
-                    status = "Error ($name): ${t.message}"
+                val name = getDisplayName(context, uri)
+                if (db.fileExists(name)) {
+                    skipped++
+                    continue
                 }
+                importStatus = "Importing $name..."
+                val pages = withContext(Dispatchers.IO) {
+                    db.importPdf(uri, targetSubject, name) { p, t ->
+                        importStatus = "Reading $name ($p/$t)..."
+                    }
+                }
+                if (pages == 0) zeroPage++ else if (pages > 0) added++
             }
-            refresh()
-            status = "✅ အသစ် $added ဖိုင် ထည့်ပြီး | ထည့်ပြီးသား $skipped ဖိုင် ကျော်ပြီး"
-            isBusy = false
+            importStatus = "Done: +$added added, $skipped skipped, $zeroPage scan(0p)"
+            onRefresh()
         }
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp)
+            .padding(14.dp)
     ) {
-        Text("PDF Database Manager", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
-        Spacer(modifier = Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("PDF Database", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Surface(
+                color = if (dbLocked) AccentGreen.copy(alpha = 0.2f) else AccentAmber.copy(alpha = 0.2f),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(
+                    if (dbLocked) "🔒 Locked" else "🔓 Unlocked",
+                    color = if (dbLocked) AccentGreen else AccentAmber,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
 
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(subjects) { subject ->
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            IMPORT_SUBJECTS.forEach { subj ->
                 FilterChip(
-                    selected = selectedSubject == subject,
-                    onClick = { onSubjectChange(subject) },
-                    label = { Text(subject, fontSize = 12.sp) }
+                    selected = targetSubject == subj,
+                    onClick = { targetSubject = subj },
+                    label = { Text(subj, fontSize = 12.sp) }
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
-
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = { pdfPicker.launch(arrayOf("application/pdf")) },
-                enabled = !isBusy,
-                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
                 shape = RoundedCornerShape(10.dp)
             ) {
-                Text(if (selectedSubject == "All") "📄 PDF ထည့် (Chemistry)" else "📄 PDF ထည့် ($selectedSubject)")
+                Text("➕ Add PDFs ($targetSubject)", color = Color.White, fontSize = 13.sp)
             }
-            OutlinedButton(
-                onClick = {
-                    scope.launch {
-                        val removed = withContext(Dispatchers.IO) { pdfDb.deleteZeroPageFiles() }
-                        refresh()
-                        status = "🗑 Scan PDF (0 pages) $removed ဖိုင် ရှင်းပြီး"
-                    }
-                },
-                shape = RoundedCornerShape(10.dp)
-            ) {
-                Text("0p ဖျက်", fontSize = 12.sp, color = Color(0xFFF87171))
-            }
-        }
-
-        if (isBusy) {
-            Spacer(modifier = Modifier.height(6.dp))
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        }
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(status, fontSize = 12.sp, color = Color(0xFFCBD5E1))
-        Spacer(modifier = Modifier.height(8.dp))
-        Text("စုစုပေါင်း: ${files.size} ဖိုင်", fontWeight = FontWeight.Bold, color = Color(0xFF94A3B8))
-        Spacer(modifier = Modifier.height(6.dp))
-
-        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(files) { file ->
-                val isScan = file.pageCount == 0
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(Color(0xFF1E293B), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+            if (!dbLocked) {
+                OutlinedButton(
+                    onClick = {
+                        val removed = db.deleteZeroPageFiles()
+                        importStatus = "Removed $removed scan (0p) PDFs"
+                        onRefresh()
+                    },
+                    shape = RoundedCornerShape(10.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(file.fileName, fontWeight = FontWeight.Medium, fontSize = 13.sp, color = Color.White)
-                        Text(
-                            if (isScan) "${file.subject} • 0 pages (Scan PDF — OCR လိုပါသည်)"
-                            else "${file.subject} • ${file.pageCount} pages",
-                            fontSize = 11.sp,
-                            color = if (isScan) Color(0xFFF87171) else Color(0xFF94A3B8)
-                        )
-                    }
-                    TextButton(onClick = {
-                        scope.launch {
-                            withContext(Dispatchers.IO) { pdfDb.deleteFile(file.subject, file.fileName) }
-                            refresh()
+                    Text("Clean 0p", color = AccentAmber, fontSize = 12.sp)
+                }
+            }
+        }
+
+        if (importStatus.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(importStatus, color = AccentGreen, fontSize = 12.sp)
+        }
+
+        Spacer(Modifier.height(10.dp))
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(files) { entry ->
+                Surface(color = CardDark, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                entry.fileName,
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "${entry.subject} • ${entry.pageCount} pages" +
+                                    if (entry.pageCount == 0) " (Scan/OCR needed)" else "",
+                                color = if (entry.pageCount == 0) AccentAmber else TextMuted,
+                                fontSize = 11.sp
+                            )
                         }
-                    }) {
-                        Text("✕", color = Color(0xFFF87171), fontWeight = FontWeight.Bold)
+                        if (!dbLocked) {
+                            Text(
+                                "🗑️",
+                                fontSize = 16.sp,
+                                modifier = Modifier
+                                    .padding(start = 8.dp)
+                                    .clickable {
+                                        db.deleteFile(entry.id)
+                                        onRefresh()
+                                    }
+                            )
+                        }
                     }
                 }
             }
@@ -667,103 +837,171 @@ fun DatabaseManagerTab(
 }
 
 @Composable
-fun SettingsTab(pdfDb: PdfDatabase, localAi: LocalAiEngine, onOpenDatabase: () -> Unit) {
+fun SettingsTab(
+    db: PdfDatabase,
+    localAi: LocalAiEngine,
+    fileCount: Int,
+    totalPages: Int,
+    dbLocked: Boolean,
+    onToggleLock: (Boolean) -> Unit,
+    onOpenDatabase: () -> Unit,
+    onRefreshDb: () -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val aiStatus by localAi.status.collectAsState()
-    val aiLoading by localAi.isLoading.collectAsState()
-    var info by remember { mutableStateOf("Loading...") }
+    var showUnlockDialog by remember { mutableStateOf(false) }
 
-    val modelPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            val name = getDisplayFileName(context, uri)
-            localAi.saveAndLoadModel(uri, name)
+    val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        try {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (_: Exception) {
         }
+        scope.launch { localAi.loadModel(uri) }
     }
 
-    LaunchedEffect(Unit) {
-        val (f, p) = withContext(Dispatchers.IO) {
-            pdfDb.listFiles("All").size to pdfDb.totalPages("All")
+    val exportDbLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { destUri ->
+        if (destUri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { db.exportDatabaseToUri(destUri) }
+            Toast.makeText(
+                context,
+                if (ok) "Exported offline_study_kb.db successfully" else "Export failed",
+                Toast.LENGTH_SHORT
+            ).show()
+            onRefreshDb()
         }
-        info = "သိမ်းဆည်းထားသော PDF: $f ဖိုင် ($p စာမျက်နှာ)"
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Text("Settings", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
+        Text("Settings", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
 
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("🤖 Offline AI Model (.gguf)", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
-                Text(aiStatus, fontSize = 13.sp, color = Color(0xFF6EE7B7))
-                if (aiLoading) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
+        // Offline AI Model Card
+        Surface(color = CardDark, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("🤖 Offline AI Model (.gguf)", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    localAi.status,
+                    color = if (localAi.isReady) AccentGreen else TextMuted,
+                    fontSize = 13.sp
+                )
                 Button(
                     onClick = { modelPicker.launch(arrayOf("*/*")) },
-                    enabled = !aiLoading,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
+                    shape = RoundedCornerShape(14.dp)
                 ) {
-                    Text("📂 Select .gguf Model (Qwen 3.5 / Gemma 4)")
+                    Text(
+                        "📂 Select .gguf Model (Qwen 3.5 / Gemma 4)",
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
                 }
-                if (localAi.savedModelUri().isNotBlank()) {
-                    OutlinedButton(
-                        onClick = { localAi.loadSavedModel() },
-                        enabled = !aiLoading,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("🔄 Reload Saved Model")
-                    }
-                }
-            }
-        }
-
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("OfflineStudyAI v3.1", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
-                Text(info, fontSize = 13.sp, color = Color(0xFFCBD5E1))
-                Text("Mode: 100% Offline (No Internet Permission)", fontSize = 12.sp, color = Color(0xFF6EE7B7))
-                Spacer(modifier = Modifier.height(4.dp))
-                Button(onClick = onOpenDatabase, modifier = Modifier.fillMaxWidth()) {
-                    Text("📚 PDF Database စီမံခန့်ခွဲမည်")
+                OutlinedButton(
+                    onClick = { scope.launch { localAi.reloadSavedModel() } },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("🔄 Reload Saved Model", color = Color.White, fontSize = 13.sp)
                 }
             }
         }
 
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        // Database Info & Permanent Lock Card
+        Surface(color = CardDark, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("OfflineStudyAI v3.2", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text("Stored PDFs: $fileCount files ($totalPages pages)", color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                Text("Mode: 100% Offline (No Internet Permission)", color = AccentGreen, fontSize = 12.sp)
+                Button(
+                    onClick = onOpenDatabase,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("📚 Manage PDF Database", color = Color.White, fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = { exportDbLauncher.launch(PdfDatabase.DB_NAME) },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("📦 Export Backup (offline_study_kb.db)", color = AccentGreen, fontSize = 13.sp)
+                }
+            }
+        }
+
+        // Permanent Lock Card (replaces dangerous Delete All button)
+        Surface(color = CardDark, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Database ရှင်းလင်းခြင်း", fontWeight = FontWeight.Bold, color = Color(0xFFF87171))
+                Text(
+                    if (dbLocked) "🔒 Database Protected (Permanent)" else "🔓 Database Unlocked",
+                    color = if (dbLocked) AccentGreen else Color(0xFFFCA5A5),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    if (dbLocked) {
+                        "Delete actions are disabled to prevent accidental loss. Export offline_study_kb.db to bake it permanently into app/src/main/assets/."
+                    } else {
+                        "Delete actions are currently enabled inside the Database tab."
+                    },
+                    color = TextMuted,
+                    fontSize = 12.sp
+                )
                 OutlinedButton(
                     onClick = {
-                        scope.launch {
-                            withContext(Dispatchers.IO) { pdfDb.clearSubject("All") }
-                            info = "သိမ်းဆည်းထားသော PDF: 0 ဖိုင် (0 စာမျက်နှာ)"
-                        }
+                        if (dbLocked) showUnlockDialog = true else onToggleLock(true)
                     },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp)
                 ) {
-                    Text("🗑 Database အားလုံး ဖျက်မည်", color = Color(0xFFF87171))
+                    Text(
+                        if (dbLocked) "Unlock Temporarily" else "🔒 Lock Database Permanently",
+                        color = if (dbLocked) TextMuted else AccentGreen,
+                        fontSize = 13.sp
+                    )
                 }
             }
         }
+    }
+
+    if (showUnlockDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnlockDialog = false },
+            title = { Text("Unlock Database?") },
+            text = { Text("This enables deleting individual PDFs in the Database tab. You can re-lock anytime.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onToggleLock(false)
+                    showUnlockDialog = false
+                }) { Text("Unlock", color = AccentAmber) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUnlockDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 }
 
-private fun getDisplayFileName(context: Context, uri: Uri): String {
-    var result: String? = null
-    if (uri.scheme == "content") {
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0) result = cursor.getString(idx)
-            }
+private fun getDisplayName(context: Context, uri: Uri): String {
+    val c = context.contentResolver.query(uri, null, null, null, null)
+    c?.use {
+        if (it.moveToFirst()) {
+            val idx = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0) return it.getString(idx)
         }
     }
-    return result ?: "document_${System.currentTimeMillis()}.pdf"
+    return uri.lastPathSegment?.substringAfterLast('/') ?: "document.pdf"
 }
