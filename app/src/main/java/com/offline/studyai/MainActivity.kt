@@ -604,6 +604,7 @@ fun AiChatTab(db: PdfDatabase, localAi: LocalAiEngine) {
         )
     }
     var busy by remember { mutableStateOf(false) }
+val aiReady by localAi.isReady.collectAsState()
 
     Column(
         modifier = Modifier
