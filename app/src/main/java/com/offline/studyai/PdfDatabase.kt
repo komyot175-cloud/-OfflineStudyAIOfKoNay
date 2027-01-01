@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import java.io.InputStream
@@ -79,38 +80,25 @@ class PdfDatabase(private val context: Context) :
         onCreate(db)
     }
 
-    fun preloadAssetsPdfs(): Int {
-        var loadedCount = 0
-        try {
-            val assetFiles = context.assets.list("")?.filter { it.lowercase(Locale.ROOT).endsWith(".pdf") } ?: emptyList()
-            val existing = listFiles("All").map { it.fileName }.toSet()
-            for (fileName in assetFiles) {
-                if (fileName !in existing) {
-                    val subject = detectSubjectFromName(fileName)
-                    context.assets.open(fileName).use { stream ->
-                        indexStream(stream, subject, fileName)
-                        loadedCount++
-                    }
-                }
-            }
-        } catch (_: Exception) {
-        }
-        return loadedCount
+    fun fileExists(fileName: String): Boolean {
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM pdf_files WHERE file_name = ? LIMIT 1",
+            arrayOf(fileName)
+        ).use { return it.moveToFirst() }
     }
 
-    private fun detectSubjectFromName(name: String): String {
-        val lower = name.lowercase(Locale.ROOT)
-        return when {
-            lower.contains("chem") -> "Chemistry"
-            lower.contains("phys") -> "Physics"
-            lower.contains("math") -> "Math"
-            lower.contains("bio") -> "Biology"
-            lower.contains("eng") -> "English"
-            else -> "General"
+    fun totalPages(subject: String = "All"): Int {
+        val db = readableDatabase
+        val cursor = if (subject == "All") {
+            db.rawQuery("SELECT COUNT(*) FROM pdf_pages", null)
+        } else {
+            db.rawQuery("SELECT COUNT(*) FROM pdf_pages WHERE subject = ?", arrayOf(subject))
         }
+        cursor.use { return if (it.moveToFirst()) it.getInt(0) else 0 }
     }
 
     fun indexPdf(uri: Uri, subject: String, fileName: String): Int {
+        if (fileExists(fileName)) return -1
         val inputStream = context.contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("Cannot open PDF file")
         return inputStream.use { stream -> indexStream(stream, subject, fileName) }
@@ -118,12 +106,11 @@ class PdfDatabase(private val context: Context) :
 
     private fun indexStream(inputStream: InputStream, subject: String, fileName: String): Int {
         var indexedPages = 0
-        val document = PDDocument.load(inputStream)
+        val document = PDDocument.load(inputStream, MemoryUsageSetting.setupTempFileOnly())
         document.use { doc ->
             val totalPages = doc.numberOfPages
             val stripper = PDFTextStripper()
             val db = writableDatabase
-
             db.beginTransaction()
             try {
                 db.delete("pdf_files", "file_name = ?", arrayOf(fileName))
@@ -182,55 +169,41 @@ class PdfDatabase(private val context: Context) :
         db.delete("pdf_pages", "subject = ? AND file_name = ?", arrayOf(subject, fileName))
     }
 
-    fun solveBatchMcqs(subject: String, rawInput: String): List<SolvedMcqResult> {
-        val mcqs = parseMcqs(rawInput)
-        return mcqs.map { mcq -> solveSingleMcq(subject, mcq) }
+    fun deleteZeroPageFiles(): Int {
+        val db = writableDatabase
+        return db.delete("pdf_files", "page_count = 0", null)
     }
 
-    private fun parseMcqs(rawInput: String): List<ParsedMcq> {
-        val normalized = rawInput.replace("\r\n", "\n").trim()
-        // Split by numbered question start like "1.", "2.", "10."
-        val blocks = Regex("(?=^\\s*\\d{1,2}[.)]\\s+)", RegexOption.MULTILINE)
-            .split(normalized)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-
-        val parsed = mutableListOf<ParsedMcq>()
-        for ((index, block) in blocks.withIndex()) {
-            val numMatch = Regex("^(\\d{1,2})[.)]\\s+").find(block)
-            val number = numMatch?.groupValues?.get(1) ?: (index + 1).toString()
-            val body = if (numMatch != null) block.substring(numMatch.range.last + 1).trim() else block
-
-            val optMatches = Regex("(?:^|\\s)([A-D])[.)]\\s+").findAll(body).toList()
-            val options = linkedMapOf<String, String>()
-            val questionText = if (optMatches.isNotEmpty()) {
-                body.substring(0, optMatches.first().range.first).trim()
-            } else {
-                body
-            }
-
-            for (i in optMatches.indices) {
-                val letter = optMatches[i].groupValues[1]
-                val start = optMatches[i].range.last + 1
-                val end = if (i + 1 < optMatches.size) optMatches[i + 1].range.first else body.length
-                val optText = body.substring(start, end).replace(Regex("\\s+"), " ").trim()
-                if (optText.isNotEmpty()) {
-                    options[letter] = optText
-                }
-            }
-
-            parsed.add(ParsedMcq(number, questionText.replace(Regex("\\s+"), " "), options))
+    fun clearSubject(subject: String) {
+        val db = writableDatabase
+        if (subject == "All") {
+            db.delete("pdf_files", null, null)
+            db.delete("pdf_pages", null, null)
+        } else {
+            db.delete("pdf_files", "subject = ?", arrayOf(subject))
+            db.delete("pdf_pages", "subject = ?", arrayOf(subject))
         }
-        return parsed
     }
 
-    private fun solveSingleMcq(subject: String, mcq: ParsedMcq): SolvedMcqResult {
-        val queryKeywords = extractKeywords(mcq.questionText)
-        val preview = if (mcq.questionText.length > 75) mcq.questionText.take(75) + "..." else mcq.questionText
+    private val stopWords = setOf(
+        "the", "and", "for", "are", "but", "not", "you", "all", "can", "was",
+        "that", "with", "from", "this", "what", "which", "when", "where", "how",
+        "does", "will", "have", "has", "been", "into", "than", "then", "they",
+        "following", "considered", "above", "below", "none", "true", "false"
+    )
 
-        if (queryKeywords.isEmpty()) {
-            return SolvedMcqResult(mcq.number, preview, "?", "ရှာမတွေ့ပါ", 0, "မေးခွန်းစာသား မပြည့်စုံပါ။", "No match")
-        }
+    private fun extractKeywords(text: String): List<String> {
+        return Regex("[a-z0-9\\u1000-\\u109F]+")
+            .findAll(text.lowercase(Locale.ROOT))
+            .map { it.value }
+            .filter { it.length >= 2 && it !in stopWords }
+            .distinct()
+            .toList()
+    }
+
+    fun search(subject: String, query: String, limit: Int = 5): List<SearchHit> {
+        val keywords = extractKeywords(query)
+        if (keywords.isEmpty()) return emptyList()
 
         val db = readableDatabase
         val cursor = if (subject == "All") {
@@ -239,158 +212,159 @@ class PdfDatabase(private val context: Context) :
             db.rawQuery("SELECT file_name, subject, page_num, content FROM pdf_pages WHERE subject = ?", arrayOf(subject))
         }
 
-        var bestWindow = ""
-        var bestScore = -1
-        var bestFile = ""
-        var bestPage = 0
-        var bestSubject = ""
-
-        // Clean blank dots from question for phrase matching
-        val cleanQuestionParts = mcq.questionText.lowercase(Locale.ROOT)
-            .split(Regex("\\.{2,}|_{2,}"))
-            .map { it.trim() }
-            .filter { it.length >= 6 }
-
+        val hits = mutableListOf<SearchHit>()
         cursor.use { c ->
             while (c.moveToNext()) {
                 val fileName = c.getString(0)
                 val rowSubject = c.getString(1)
                 val pageNum = c.getInt(2)
                 val content = c.getString(3)
-                val lowerContent = content.lowercase(Locale.ROOT)
+                val lower = content.lowercase(Locale.ROOT)
 
-                // Find best anchor index
-                var matchedCount = 0
+                var score = 0
                 var firstIdx = -1
-                for (kw in queryKeywords) {
-                    val idx = lowerContent.indexOf(kw)
+                for (kw in keywords) {
+                    val idx = lower.indexOf(kw)
                     if (idx >= 0) {
-                        matchedCount++
+                        score += if (kw.length >= 5) 3 else 2
                         if (firstIdx < 0) firstIdx = idx
                     }
                 }
-                if (matchedCount == 0) continue
-
-                var score = matchedCount * 3
-                for (part in cleanQuestionParts) {
-                    val pIdx = lowerContent.indexOf(part)
-                    if (pIdx >= 0) {
-                        score += 10
-                        firstIdx = pIdx
-                    }
-                }
-
-                if (score > bestScore) {
-                    bestScore = score
-                    bestFile = fileName
-                    bestPage = pageNum
-                    bestSubject = rowSubject
-                    val start = (firstIdx - 120).coerceAtLeast(0)
-                    val end = (firstIdx + 260).coerceAtMost(content.length)
-                    bestWindow = content.substring(start, end).trim()
+                if (score > 0) {
+                    val start = (firstIdx - 80).coerceAtLeast(0)
+                    val end = (firstIdx + 180).coerceAtMost(content.length)
+                    val snippet = (if (start > 0) "..." else "") +
+                        content.substring(start, end).trim() +
+                        (if (end < content.length) "..." else "")
+                    hits.add(SearchHit(fileName, rowSubject, pageNum, score, snippet))
                 }
             }
         }
+        return hits.sortedByDescending { it.score }.take(limit)
+    }
 
-        if (bestScore <= 0 || bestWindow.isEmpty()) {
+    fun parseMcqs(rawInput: String): List<ParsedMcq> {
+        val text = rawInput.trim()
+        if (text.isEmpty()) return emptyList()
+
+        // Match 1., 1), Q1., Q1:, Question 1. etc.
+        val qStartRegex = Regex("(?m)(?:^|\\n)\\s*(?:Question\\s+|Q\\s*)?(\\d{1,3})\\s*[.):\\-]\\s+")
+        val matches = qStartRegex.findAll(text).toList()
+
+        if (matches.isEmpty()) {
+            return listOf(parseSingleBlock("1", text))
+        }
+
+        val parsed = mutableListOf<ParsedMcq>()
+        for (i in matches.indices) {
+            val number = matches[i].groupValues[1]
+            val start = matches[i].range.last + 1
+            val end = if (i + 1 < matches.size) matches[i + 1].range.first else text.length
+            val block = text.substring(start, end).trim()
+            if (block.isNotEmpty()) {
+                parsed.add(parseSingleBlock(number, block))
+            }
+        }
+        return parsed
+    }
+
+    private fun parseSingleBlock(number: String, block: String): ParsedMcq {
+        // Split inline or multi-line options: A. ... B. ... C. ... D. ...
+        val optRegex = Regex("(?<=^|[\\s\\n])([A-Da-d])\\s*[.):]\\s*")
+        val optMatches = optRegex.findAll(block).toList()
+
+        if (optMatches.isEmpty()) {
+            return ParsedMcq(number, block.replace(Regex("\\s+"), " ").trim(), emptyMap())
+        }
+
+        val questionPart = block.substring(0, optMatches.first().range.first)
+            .replace(Regex("\\s+"), " ").trim()
+        val options = linkedMapOf<String, String>()
+        for (i in optMatches.indices) {
+            val letter = optMatches[i].groupValues[1].uppercase(Locale.ROOT)
+            val valStart = optMatches[i].range.last + 1
+            val valEnd = if (i + 1 < optMatches.size) optMatches[i + 1].range.first else block.length
+            val optText = block.substring(valStart, valEnd).replace(Regex("\\s+"), " ").trim()
+            if (optText.isNotEmpty() && letter !in options) {
+                options[letter] = optText
+            }
+        }
+        return ParsedMcq(number, questionPart, options)
+    }
+
+    fun solveMcqBatch(subject: String, rawInput: String): List<SolvedMcqResult> {
+        val mcqs = parseMcqs(rawInput)
+        return mcqs.map { mcq -> solveSingleMcq(subject, mcq) }
+    }
+
+    private fun solveSingleMcq(subject: String, mcq: ParsedMcq): SolvedMcqResult {
+        val hits = search(subject, mcq.questionText, limit = 5)
+        if (hits.isEmpty()) {
             return SolvedMcqResult(
                 number = mcq.number,
-                questionPreview = preview,
+                questionPreview = mcq.questionText.take(100),
                 chosenLetter = "?",
-                chosenText = "PDF ထဲ မတွေ့ပါ",
+                chosenText = "PDF ထဲမှာ တိုက်ရိုက်မတွေ့ပါ",
                 confidencePercent = 0,
-                explanation = "လက်ရှိ PDF Database ထဲမှာ ဒီမေးခွန်းနဲ့ ကိုက်ညီတဲ့ အချက်အလက် မတွေ့ပါ။",
+                explanation = "Offline AI မော်ဒယ် (v3.1) ချိတ်ဆက်ပြီးပါက တွက်ချက်ဖြေပေးပါမည်။",
                 sourceInfo = "Not found in PDF"
             )
         }
 
-        val lowerWindow = bestWindow.lowercase(Locale.ROOT)
-        var bestLetter = "?"
-        var bestOptText = ""
-        var bestOptScore = -1
-        var secondOptScore = 0
+        val isNegation = Regex("\\b(not|except|false|incorrect|least)\\b", RegexOption.IGNORE_CASE)
+            .containsMatchIn(mcq.questionText)
+        val combinedText = hits.joinToString(" ") { it.snippet.lowercase(Locale.ROOT) }
+        val topHit = hits.first()
 
-        if (mcq.options.isNotEmpty()) {
-            for ((letter, optText) in mcq.options) {
-                val lowerOpt = optText.lowercase(Locale.ROOT).trim()
-                var oScore = 0
-
-                // Direct option match near question text
-                if (lowerOpt.length >= 2 && lowerWindow.contains(lowerOpt)) {
-                    oScore += 12
-                }
-                // Word-by-word match
-                val optWords = extractKeywords(optText)
-                for (w in optWords) {
-                    if (lowerWindow.contains(w)) oScore += 4
-                }
-                // Check if answer key pattern exists e.g. "Ans: A" or "Answer: A" or "(A)"
-                if (Regex("(?:ans|answer)[:\\s]+$letter\\b", RegexOption.IGNORE_CASE).containsMatchIn(bestWindow)) {
-                    oScore += 20
-                }
-                // Check fill-in-the-blank replacement match
-                if (mcq.questionText.contains("...") || mcq.questionText.contains("___")) {
-                    val filled = mcq.questionText.lowercase(Locale.ROOT)
-                        .replace(Regex("\\.{2,}|_{2,}"), lowerOpt)
-                        .replace(Regex("\\s+"), " ")
-                        .trim()
-                    val shortFilled = filled.take(45)
-                    if (shortFilled.length >= 10 && lowerWindow.contains(shortFilled)) {
-                        oScore += 25
-                    }
-                }
-
-                if (oScore > bestOptScore) {
-                    secondOptScore = bestOptScore.coerceAtLeast(0)
-                    bestOptScore = oScore
-                    bestLetter = letter
-                    bestOptText = optText
-                } else if (oScore > secondOptScore) {
-                    secondOptScore = oScore
-                }
-            }
+        if (mcq.options.isEmpty()) {
+            return SolvedMcqResult(
+                number = mcq.number,
+                questionPreview = mcq.questionText.take(100),
+                chosenLetter = "✓",
+                chosenText = "PDF အထောက်အထား တွေ့ရှိ",
+                confidencePercent = (topHit.score * 6).coerceIn(30, 95),
+                explanation = topHit.snippet,
+                sourceInfo = "[PDF] ${topHit.subject} • ${topHit.fileName} (p.${topHit.page})"
+            )
         }
 
-        // Confidence percentage calculation
-        val rawConfidence = if (mcq.options.isEmpty()) {
-            (bestScore * 6).coerceIn(50, 95)
+        // Score each option against retrieved PDF evidence
+        val scores = mcq.options.mapValues { (_, optText) ->
+            val optLower = optText.lowercase(Locale.ROOT)
+            val optKeywords = extractKeywords(optText)
+            var s = 0
+            if (optLower.length >= 3 && combinedText.contains(optLower)) s += 10
+            for (kw in optKeywords) {
+                if (combinedText.contains(kw)) s += 3
+            }
+            s
+        }
+
+        val chosenEntry = if (isNegation) {
+            // For "NOT / EXCEPT" questions, pick the option LEAST mentioned in the matching textbook passage
+            scores.entries.minByOrNull { it.value }!!
         } else {
-            val base = when {
-                bestOptScore >= 20 -> 92
-                bestOptScore >= 12 -> 84
-                bestOptScore >= 6 -> 68
-                bestOptScore > 0 -> 52
-                else -> 30
-            }
-            val marginBonus = ((bestOptScore - secondOptScore).coerceIn(0, 12) / 2)
-            (base + marginBonus).coerceIn(30, 98)
+            scores.entries.maxByOrNull { it.value }!!
         }
 
-        val cleanSnippet = if (bestWindow.length > 160) bestWindow.take(160) + "..." else bestWindow
+        val bestLetter = chosenEntry.key
+        val bestText = mcq.options[bestLetter] ?: ""
+        val maxOptScore = scores.values.maxOrNull() ?: 0
+        val confidence = when {
+            isNegation && maxOptScore > 0 -> (60 + topHit.score * 2).coerceIn(50, 88)
+            chosenEntry.value == 0 -> 25
+            else -> ((chosenEntry.value * 6) + (topHit.score * 2)).coerceIn(35, 96)
+        }
 
+        val note = if (isNegation) " [NOT မေးခွန်း]" else ""
         return SolvedMcqResult(
             number = mcq.number,
-            questionPreview = preview,
+            questionPreview = mcq.questionText.take(100),
             chosenLetter = bestLetter,
-            chosenText = if (bestOptText.isNotEmpty()) bestOptText else "အပိုဒ်တိုက်စစ်ရလဒ်",
-            confidencePercent = rawConfidence,
-            explanation = cleanSnippet,
-            sourceInfo = "$bestSubject • $bestFile (p.$bestPage)"
+            chosenText = bestText,
+            confidencePercent = confidence,
+            explanation = topHit.snippet + note,
+            sourceInfo = "[PDF] ${topHit.subject} • ${topHit.fileName} (p.${topHit.page})"
         )
-    }
-
-    private fun extractKeywords(text: String): List<String> {
-        val stopWords = setOf(
-            "the", "and", "for", "are", "but", "not", "you", "all", "can", "was",
-            "that", "with", "from", "this", "what", "which", "when", "where", "how",
-            "does", "will", "have", "has", "been", "into", "than", "then", "they",
-            "its", "their", "true", "false", "following", "statement"
-        )
-        return Regex("[a-z0-9\\u1000-\\u109F]+")
-            .findAll(text.lowercase(Locale.ROOT))
-            .map { it.value }
-            .filter { it.length >= 2 && it !in stopWords }
-            .distinct()
-            .toList()
     }
 }
