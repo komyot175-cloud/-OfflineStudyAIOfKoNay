@@ -188,7 +188,8 @@ fun McqSolverTab(
     var statusText by remember { mutableStateOf("Ready (100% Offline)") }
     var isSolving by remember { mutableStateOf(false) }
 
-    val aiReady = localAi.isReady
+    val aiReady by localAi.isReady.collectAsState()
+
 
     val copyToClipboard: (String, String) -> Unit = { label, text ->
         val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
