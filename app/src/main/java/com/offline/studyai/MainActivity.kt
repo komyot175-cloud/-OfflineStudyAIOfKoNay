@@ -864,7 +864,9 @@ val aiStatus by localAi.status.collectAsState()
             )
         } catch (_: Exception) {
         }
-        scope.launch { localAi.loadModel(uri) }
+        val name = getDisplayName(context, uri)
+localAi.saveAndLoadModel(uri, name)
+
     }
 
     val exportDbLauncher = rememberLauncherForActivityResult(
