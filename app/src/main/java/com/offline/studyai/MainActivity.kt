@@ -14,6 +14,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -27,12 +28,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -47,6 +51,40 @@ private val SUBJECTS = listOf("All", "Chemistry", "Math", "Physics", "Biology", 
 private val IMPORT_SUBJECTS = listOf("Chemistry", "Math", "Physics", "Biology", "English")
 
 data class ChatMsg(val role: String, val text: String, val source: String = "")
+
+private fun stripStopTokens(text: String): String =
+    text.replace(Regex("<\\|im[^>]*>|<\\|im.*$|<end_of_turn>|<start_of_turn>.*$|<eos>|</s>"), "").trim()
+
+private fun extractOptionLetter(reply: String, options: Map<String, String>): String {
+    val clean = stripStopTokens(reply)
+    if (clean.isBlank()) return ""
+
+    // 1. Explicit ANS: / ANSWER: patterns
+    Regex("(?:ANS|ANSWER|CORRECT\\s*ANSWER)\\s*[:\\-=]?\\s*\\**\\(?([A-D])\\)?\\**", RegexOption.IGNORE_CASE)
+        .find(clean)?.groupValues?.get(1)?.uppercase()?.let { return it }
+
+    // 2. Natural sentence pattern: "correct option is B", "choice is (C)"
+    Regex("(?:correct|best|right)\\s+(?:option|choice|answer)?\\s*(?:is|:)?\\s*\\**\\(?([A-D])\\)?\\**", RegexOption.IGNORE_CASE)
+        .find(clean)?.groupValues?.get(1)?.uppercase()?.let { return it }
+
+    // 3. Leading letter on a line: "B)", "C.", "(A)", "**D**"
+    Regex("^\\s*\\**\\(?([A-D])\\)?\\**[.):\\s]", RegexOption.MULTILINE)
+        .find(clean)?.groupValues?.get(1)?.uppercase()?.let { return it }
+
+    // 4. Lone letter inside parentheses or entire short reply
+    Regex("^\\s*([A-D])\\s*$").find(clean)?.groupValues?.get(1)?.uppercase()?.let { return it }
+    Regex("\\(([A-D])\\)").find(clean)?.groupValues?.get(1)?.uppercase()?.let { return it }
+
+    // 5. Fallback: check if reply mentions one unique option's exact text
+    val lower = clean.lowercase()
+    val matchedKeys = options.entries.filter { (_, v) ->
+        val vt = v.trim().lowercase()
+        vt.length >= 4 && lower.contains(vt)
+    }.map { it.key.uppercase() }
+    if (matchedKeys.size == 1) return matchedKeys.first()
+
+    return ""
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -186,11 +224,13 @@ fun McqSolverTab(
     var useAiMode by remember { mutableStateOf(true) }
     var inputText by remember { mutableStateOf("") }
     var inputExpanded by remember { mutableStateOf(true) }
+    var inputBoxHeightDp by remember { mutableFloatStateOf(165f) } // Draggable/resizable live height!
     var results by remember { mutableStateOf<List<SolvedMcqResult>>(emptyList()) }
     var filterMode by remember { mutableStateOf("All") } // All | Low% | AI | PDF | Saved
     var expandedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var statusText by remember { mutableStateOf("Ready (100% Offline)") }
     var isSolving by remember { mutableStateOf(false) }
+    var solveJob by remember { mutableStateOf<Job?>(null) }
 
     val aiReady by localAi.isReady.collectAsState()
 
@@ -212,7 +252,7 @@ fun McqSolverTab(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .padding(horizontal = 14.dp, vertical = 8.dp)
     ) {
         // Header
         Row(
@@ -224,13 +264,13 @@ fun McqSolverTab(
                 Text(
                     "OfflineStudyAI v4.0",
                     color = Color.White,
-                    fontSize = 20.sp,
+                    fontSize = 19.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
                     "$fileCount PDF • $totalPages pages",
-                    color = TextMuted,
-                    fontSize = 12.sp
+                    color = if (fileCount == 0) AccentAmber else TextMuted,
+                    fontSize = 11.sp
                 )
             }
             Surface(
@@ -242,12 +282,12 @@ fun McqSolverTab(
                     color = if (aiReady) AccentGreen else TextMuted,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                 )
             }
         }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
 
         // Subject chips
         Row(
@@ -260,7 +300,7 @@ fun McqSolverTab(
                 FilterChip(
                     selected = selectedSubject == subj,
                     onClick = { selectedSubject = subj },
-                    label = { Text(subj, fontSize = 12.sp) }
+                    label = { Text(subj, fontSize = 11.sp) }
                 )
             }
         }
@@ -270,18 +310,18 @@ fun McqSolverTab(
             FilterChip(
                 selected = useAiMode,
                 onClick = { useAiMode = true },
-                label = { Text("🤖 PDF + AI", fontSize = 12.sp) }
+                label = { Text("🤖 PDF + AI", fontSize = 11.sp) }
             )
             FilterChip(
                 selected = !useAiMode,
                 onClick = { useAiMode = false },
-                label = { Text("⚡ PDF Fast", fontSize = 12.sp) }
+                label = { Text("⚡ PDF Fast", fontSize = 11.sp) }
             )
         }
 
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(4.dp))
 
-        // Auto-growing & auto-collapsible MCQ Input Box
+        // Draggable / Resizable & Auto-Collapsible MCQ Input Box
         if (inputExpanded || results.isEmpty()) {
             OutlinedTextField(
                 value = inputText,
@@ -293,12 +333,30 @@ fun McqSolverTab(
                         fontSize = 13.sp
                     )
                 },
-                maxLines = 20,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 110.dp, max = 380.dp),
+                    .height(inputBoxHeightDp.dp),
                 shape = RoundedCornerShape(12.dp)
             )
+            // Drag Handle: slide up/down freely to resize the question box!
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(18.dp)
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures { _, dragAmount ->
+                            inputBoxHeightDp = (inputBoxHeightDp + dragAmount * 0.45f).coerceIn(80f, 440f)
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(46.dp)
+                        .height(4.dp)
+                        .background(TextMuted.copy(alpha = 0.55f), RoundedCornerShape(50))
+                )
+            }
         } else {
             Surface(
                 color = CardDark,
@@ -308,7 +366,7 @@ fun McqSolverTab(
                     .clickable { inputExpanded = true }
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -321,117 +379,180 @@ fun McqSolverTab(
                     Text("Expand ▼", color = AccentBlue, fontSize = 12.sp)
                 }
             }
+            Spacer(Modifier.height(6.dp))
         }
 
-        Spacer(Modifier.height(8.dp))
-
-        // Action buttons
+        // Action buttons (with Stop button during batch AI verification)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Button(
                 onClick = {
-                    if (inputText.isBlank() || isSolving) return@Button
+                    if (isSolving) {
+                        solveJob?.cancel()
+                        isSolving = false
+                        statusText = "Stopped (${results.size} shown)"
+                        return@Button
+                    }
+                    if (inputText.isBlank()) return@Button
+
                     isSolving = true
                     filterMode = "All"
-                    expandedIds = emptySet()
-                    scope.launch {
+                    expandedIds = emptySet() // Always keep proofs folded cleanly!
+                    results = emptyList()
+
+                    solveJob = scope.launch {
                         val mcqs = withContext(Dispatchers.Default) { db.parseMcqs(inputText) }
+                        if (mcqs.isEmpty()) {
+                            statusText = "No MCQ questions detected"
+                            isSolving = false
+                            return@launch
+                        }
+
+                        // Compute instant PDF baseline first
+                        val pdfBaseline = withContext(Dispatchers.IO) {
+                            db.solveMcqBatch(inputText, selectedSubject)
+                        }
+
                         if (useAiMode && aiReady) {
-                            val out = mutableListOf<SolvedMcqResult>()
+                            // Show instant rows immediately while AI checks each one
+                            results = pdfBaseline
+                            inputExpanded = false
+                            val out = pdfBaseline.toMutableList()
+                            var aiCount = 0
+
                             for ((idx, mcq) in mcqs.withIndex()) {
-                                statusText = "🤖 AI solving ${idx + 1}/${mcqs.size}..."
+                                statusText = "🤖 AI verifying ${idx + 1}/${mcqs.size}..."
+                                if (idx > 0) {
+                                    // Give native llama.cpp a short breather so #2..#100 never choke!
+                                    delay(300L)
+                                }
+
                                 val hits = withContext(Dispatchers.IO) {
-                                    db.search(mcq.questionText, selectedSubject, limit = 2)
+                                    db.search(mcq.questionText, selectedSubject, limit = 1)
                                 }
-                                val contextStr = hits.joinToString("\n") {
-                                    "[${it.fileName} p.${it.pageNumber}] ${it.snippet}"
-                                }
-                                val optsStr = mcq.options.entries.joinToString("\n") { "${it.key}. ${it.value}" }
+                                val contextStr = hits.firstOrNull()?.let {
+                                    "[${it.fileName} p.${it.pageNumber}] ${it.snippet.take(320)}"
+                                }.orEmpty()
+                                val optsStr = mcq.options.entries.joinToString("\n") { "${it.key}) ${it.value}" }
+
                                 val prompt = buildString {
-                                    appendLine("You are an expert exam tutor. Answer the MCQ carefully (watch for NOT, EXCEPT, indirect wording, and calculations).")
-                                    if (contextStr.isNotBlank()) {
-                                        appendLine("Reference PDF notes:\n$contextStr")
-                                    }
-                                    appendLine("Question ${mcq.number}: ${mcq.questionText}")
+                                    appendLine("Choose the ONE best answer (check NOT, EXCEPT, logic, and calculations).")
+                                    if (contextStr.isNotBlank()) appendLine("Note: $contextStr")
+                                    appendLine("Q: ${mcq.questionText}")
                                     if (optsStr.isNotBlank()) appendLine(optsStr)
-                                    appendLine("Reply strictly in ONE line: ANSWER: <A/B/C/D> | REASON: <brief proof>")
+                                    appendLine("Reply concisely:")
+                                    appendLine("ANS: A/B/C/D")
+                                    appendLine("WHY: short reason")
                                 }
-                                val aiReply = localAi.ask(prompt)
-                                val ansLetter = Regex("ANSWER\\s*:\\s*\\(?([A-D])\\)?", RegexOption.IGNORE_CASE)
-                                    .find(aiReply)?.groupValues?.get(1)?.uppercase()
-                                    ?: Regex("\\b([A-D])\\b").find(aiReply)?.groupValues?.get(1) ?: "?"
-                                val reason = Regex("REASON\\s*:\\s*(.+)", RegexOption.IGNORE_CASE)
-                                    .find(aiReply)?.groupValues?.get(1)?.trim()
-                                    ?: aiReply.trim()
-                                val src = hits.firstOrNull()?.let {
-                                    "[AI + PDF] ${it.subject} • ${it.fileName} (p.${it.pageNumber})"
-                                } ?: "[AI Reasoning]"
-                                out.add(
-                                    SolvedMcqResult(
-                                        number = mcq.number,
-                                        questionPreview = mcq.questionText.take(100),
-                                        chosenLetter = ansLetter,
-                                        chosenText = mcq.options[ansLetter].orEmpty(),
-                                        confidencePercent = if (ansLetter in listOf("A", "B", "C", "D")) 92 else 45,
-                                        explanation = reason,
-                                        sourceInfo = src,
-                                        isAiVerified = true
-                                    )
+
+                                var rawReply = localAi.ask(prompt)
+                                var ansLetter = extractOptionLetter(rawReply, mcq.options)
+
+                                // Automatic 1x retry with ultra-short forced prompt if reply missed A/B/C/D
+                                if (ansLetter !in listOf("A", "B", "C", "D")) {
+                                    delay(350L)
+                                    val retryPrompt = buildString {
+                                        appendLine("Q: ${mcq.questionText}")
+                                        if (optsStr.isNotBlank()) appendLine(optsStr)
+                                        appendLine("Reply with ONLY the single correct letter: A, B, C, or D.")
+                                    }
+                                    val retryReply = localAi.ask(retryPrompt)
+                                    ansLetter = extractOptionLetter(retryReply, mcq.options)
+                                    if (rawReply.isBlank()) rawReply = retryReply
+                                }
+
+                                val cleanReply = stripStopTokens(rawReply)
+                                val reason = Regex("(?:WHY|REASON)\\s*[:\\-]?\\s*(.+)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                                    .find(cleanReply)?.groupValues?.get(1)?.trim()
+                                    ?: cleanReply.lines().drop(1).joinToString(" ").ifBlank { cleanReply }.take(220)
+
+                                val fallback = pdfBaseline.getOrNull(idx)
+                                val usedAi = ansLetter in listOf("A", "B", "C", "D")
+                                if (usedAi) aiCount++
+
+                                val finalLetter = when {
+                                    usedAi -> ansLetter
+                                    fallback != null && fallback.chosenLetter in listOf("A", "B", "C", "D") -> fallback.chosenLetter
+                                    else -> "?"
+                                }
+                                val src = if (usedAi) {
+                                    hits.firstOrNull()?.let { "[AI + PDF] ${it.subject} • ${it.fileName} (p.${it.pageNumber})" }
+                                        ?: "[AI Reasoning]"
+                                } else {
+                                    fallback?.sourceInfo ?: if (fileCount == 0) "[No PDFs loaded]" else "[PDF Fallback]"
+                                }
+                                val finalReason = when {
+                                    usedAi -> reason.ifBlank { fallback?.explanation.orEmpty().ifBlank { "Verified by Offline AI." } }
+                                    fallback != null && fallback.explanation.isNotBlank() -> fallback.explanation
+                                    fileCount == 0 -> "AI timed out and no PDFs are imported yet. Open Database tab to add PDFs."
+                                    else -> cleanReply.ifBlank { "Could not verify confidently." }
+                                }
+
+                                val item = SolvedMcqResult(
+                                    number = mcq.number,
+                                    questionPreview = mcq.questionText.take(100),
+                                    chosenLetter = finalLetter,
+                                    chosenText = mcq.options[finalLetter].orEmpty(),
+                                    confidencePercent = when {
+                                        usedAi -> if (fallback?.chosenLetter == finalLetter) 96 else 88
+                                        else -> fallback?.confidencePercent ?: 45
+                                    },
+                                    explanation = finalReason,
+                                    sourceInfo = src,
+                                    isAiVerified = usedAi
                                 )
+                                if (idx < out.size) out[idx] = item else out.add(item)
                                 results = out.toList()
                             }
-                            statusText = "✅ AI verified ${out.size} question(s)"
+                            statusText = "✅ AI verified $aiCount/${out.size} (tap any row for proof)"
                         } else {
-                            statusText = "Searching PDFs..."
-                            val solved = withContext(Dispatchers.IO) {
-                                db.solveMcqBatch(inputText, selectedSubject)
-                            }
-                            results = solved
+                            results = pdfBaseline
+                            inputExpanded = false
                             statusText = if (useAiMode && !aiReady) {
-                                "✅ PDF checked ${solved.size} (Load .gguf in Settings for AI)"
+                                "✅ PDF checked ${pdfBaseline.size} (Load .gguf for AI)"
                             } else {
-                                "✅ PDF checked ${solved.size} question(s)"
+                                "✅ PDF checked ${pdfBaseline.size} (tap any row for proof)"
                             }
                         }
-                        inputExpanded = false
-                        expandedIds = if (results.size <= 3) {
-                            results.map { "${it.number}_${it.questionPreview}" }.toSet()
-                        } else {
-                            emptySet()
-                        }
+                        expandedIds = emptySet() // Keep all reasons collapsed!
                         isSolving = false
                     }
                 },
                 modifier = Modifier
                     .weight(1f)
-                    .height(48.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = AccentGreen),
+                    .height(44.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isSolving) Color(0xFFEF4444) else AccentGreen
+                ),
                 shape = RoundedCornerShape(12.dp)
             ) {
                 Text(
-                    if (isSolving) "Checking..." else "⚡ Verify Answers",
-                    color = Color.Black,
+                    if (isSolving) "■ Stop" else "⚡ Verify Answers",
+                    color = if (isSolving) Color.White else Color.Black,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp
+                    fontSize = 14.sp
                 )
             }
             OutlinedButton(
                 onClick = {
+                    solveJob?.cancel()
+                    isSolving = false
                     inputText = ""
                     results = emptyList()
                     inputExpanded = true
+                    expandedIds = emptySet()
                     statusText = "Cleared"
                 },
-                modifier = Modifier.height(48.dp),
+                modifier = Modifier.height(44.dp),
                 shape = RoundedCornerShape(12.dp)
             ) {
-                Text("Clear", color = Color(0xFFFCA5A5))
+                Text("Clear", color = Color(0xFFFCA5A5), fontSize = 13.sp)
             }
         }
 
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(4.dp))
 
         // Status + Copy Key / Copy All
         Row(
@@ -442,7 +563,7 @@ fun McqSolverTab(
             Text(
                 statusText,
                 color = TextMuted,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
@@ -477,7 +598,6 @@ fun McqSolverTab(
 
         // Filter chips
         if (results.isNotEmpty() || savedBookmarks.isNotEmpty()) {
-            Spacer(Modifier.height(4.dp))
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -495,21 +615,21 @@ fun McqSolverTab(
             }
         }
 
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(4.dp))
 
-        // Compact 1-line rows (8–12 visible at once) with Tap-to-Expand
+        // Ultra-compact 1-line rows (10–15+ visible at once!) with proofs ALWAYS folded until tapped
         LazyColumn(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             if (filterMode == "Saved") {
                 items(savedBookmarks.toList()) { item ->
-                    Surface(color = CardDark, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    Surface(color = CardDark, shape = RoundedCornerShape(9.dp), modifier = Modifier.fillMaxWidth()) {
                         Text(
                             "★ $item",
                             color = Color.White,
-                            fontSize = 13.sp,
-                            modifier = Modifier.padding(10.dp)
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                         )
                     }
                 }
@@ -524,14 +644,14 @@ fun McqSolverTab(
                     }
                     Surface(
                         color = CardDark,
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(9.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
                                 expandedIds = if (isExpanded) expandedIds - rowKey else expandedIds + rowKey
                             }
                     ) {
-                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                        Column(modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -541,7 +661,7 @@ fun McqSolverTab(
                                     text = "${res.number}. ${res.chosenLetter}" +
                                         if (res.chosenText.isNotBlank()) " • ${res.chosenText}" else "",
                                     color = Color.White,
-                                    fontSize = 14.sp,
+                                    fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = if (isExpanded) 3 else 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -551,33 +671,33 @@ fun McqSolverTab(
                                 Text(
                                     "${res.confidencePercent}%",
                                     color = confColor,
-                                    fontSize = 12.sp,
+                                    fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
                                     if (isBookmarked(res)) "★" else "☆",
                                     color = if (isBookmarked(res)) AccentAmber else TextMuted,
-                                    fontSize = 16.sp,
+                                    fontSize = 15.sp,
                                     modifier = Modifier.clickable { onToggleBookmark(res) }
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Text(
                                     if (isExpanded) "▲" else "▼",
                                     color = TextMuted,
-                                    fontSize = 11.sp
+                                    fontSize = 10.sp
                                 )
                             }
 
                             if (isExpanded) {
-                                Spacer(Modifier.height(6.dp))
+                                Spacer(Modifier.height(5.dp))
                                 Text(
                                     "Proof: ${res.explanation}",
                                     color = Color(0xFFCBD5E1),
                                     fontSize = 12.sp,
-                                    lineHeight = 17.sp
+                                    lineHeight = 16.sp
                                 )
-                                Spacer(Modifier.height(4.dp))
+                                Spacer(Modifier.height(3.dp))
                                 Text(
                                     res.sourceInfo,
                                     color = AccentBlue,
@@ -841,9 +961,7 @@ fun AiChatTab(db: PdfDatabase, localAi: LocalAiEngine) {
                                         }
                                         streamed.clear()
                                         streamed.append(next)
-                                        val cleanPartial = next
-                                            .replace(Regex("<\\|im[^>]*>|<\\|im.*$|<end_of_turn>|<eos>"), "")
-                                            .trim()
+                                        val cleanPartial = stripStopTokens(next)
                                         val updated = messages.toMutableList()
                                         if (aiIndex in updated.indices) {
                                             updated[aiIndex] = updated[aiIndex].copy(text = cleanPartial)
@@ -856,10 +974,7 @@ fun AiChatTab(db: PdfDatabase, localAi: LocalAiEngine) {
 
                                 val src = hits.firstOrNull()?.let { "[PDF] ${it.fileName} (p.${it.pageNumber})" }
                                     ?: if (aiReady) "[Offline AI]" else ""
-                                val cleanFinal = finalReply
-                                    .ifBlank { streamed.toString() }
-                                    .replace(Regex("<\\|im[^>]*>|<\\|im.*$|<end_of_turn>|<eos>"), "")
-                                    .trim()
+                                val cleanFinal = stripStopTokens(finalReply.ifBlank { streamed.toString() })
                                 val updated = messages.toMutableList()
                                 if (aiIndex in updated.indices) {
                                     updated[aiIndex] = ChatMsg("ai", cleanFinal, src)
