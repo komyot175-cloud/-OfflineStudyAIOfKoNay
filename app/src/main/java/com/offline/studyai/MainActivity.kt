@@ -98,10 +98,12 @@ fun OfflineStudyApp() {
         savedBookmarks.contains(key)
     }
 
+    val isChatTab = activeTab == 1
+
     Scaffold(
-        containerColor = BgDark,
+        containerColor = if (isChatTab) Color(0xFF000000) else BgDark,
         bottomBar = {
-            NavigationBar(containerColor = Color(0xFF131B2B)) {
+            NavigationBar(containerColor = if (isChatTab) Color(0xFF000000) else Color(0xFF131B2B)) {
                 NavigationBarItem(
                     selected = activeTab == 0,
                     onClick = { activeTab = 0 },
@@ -133,7 +135,7 @@ fun OfflineStudyApp() {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .background(BgDark)
+                .background(if (isChatTab) Color(0xFF000000) else BgDark)
         ) {
             when (activeTab) {
                 0 -> McqSolverTab(
@@ -594,18 +596,20 @@ fun McqSolverTab(
 fun AiChatTab(db: PdfDatabase, localAi: LocalAiEngine) {
     val scope = rememberCoroutineScope()
     val aiReady by localAi.isReady.collectAsState()
+    val aiLoading by localAi.isLoading.collectAsState()
     val listState = rememberLazyListState()
-    var input by remember { mutableStateOf("") }
-    var messages by remember {
-        mutableStateOf(
-            listOf(
-                ChatMsg(
-                    "ai",
-                    "Ask any question — direct, indirect, calculations, or outside-PDF topics. Load a .gguf model in Settings for full AI reasoning."
-                )
-            )
-        )
+    val modelLabel = remember(aiReady, aiLoading) {
+        val raw = localAi.savedModelName()
+        when {
+            raw.contains("gemma", ignoreCase = true) -> "Gemma 4"
+            raw.contains("qwen", ignoreCase = true) -> "Qwen 3.5"
+            raw.isNotBlank() -> raw.substringBefore("-").take(12)
+            else -> "Offline AI"
+        }
     }
+
+    var input by remember { mutableStateOf("") }
+    var messages by remember { mutableStateOf<List<ChatMsg>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
 
     LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length) {
@@ -614,145 +618,266 @@ fun AiChatTab(db: PdfDatabase, localAi: LocalAiEngine) {
         }
     }
 
+    val oledBlack = Color(0xFF000000)
+    val pillBg = Color(0xFF202123)
+    val userBubbleBg = Color(0xFF2F2F2F)
+    val subtleText = Color(0xFF9E9E9E)
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(14.dp)
+            .background(oledBlack)
+            .padding(horizontal = 14.dp, vertical = 8.dp)
     ) {
+        // Minimal ChatGPT-style top bar
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column {
-                Text("AI Tutor Chat", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                Text(
-                    if (aiReady) "🤖 AI Ready (Live Streaming)" else "PDF Search Fallback (Load .gguf in Settings)",
-                    color = if (aiReady) AccentGreen else TextMuted,
-                    fontSize = 12.sp
-                )
-            }
-            if (messages.size > 1) {
-                TextButton(onClick = {
-                    if (!busy) {
-                        messages = listOf(messages.first())
-                    }
-                }) {
-                    Text("Clear", color = TextMuted, fontSize = 12.sp)
-                }
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        // ChatGPT-style bubbles: User RIGHT, AI LEFT
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            items(messages) { msg ->
-                val isUser = msg.role == "user"
-                Box(
-                    modifier = Modifier.fillMaxWidth(),
-                    contentAlignment = if (isUser) Alignment.CenterEnd else Alignment.CenterStart
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    color = Color(0xFF1A1A1A),
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier.size(38.dp)
                 ) {
-                    Surface(
-                        color = if (isUser) Color(0xFF1D4ED8) else CardDark,
-                        shape = if (isUser) {
-                            RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 4.dp)
-                        } else {
-                            RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 4.dp, bottomEnd = 16.dp)
-                        },
-                        modifier = Modifier.widthIn(max = 310.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp)) {
-                            Text(
-                                if (isUser) "You" else "AI Tutor",
-                                color = if (isUser) Color(0xFFDBEAFE) else AccentGreen,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Spacer(Modifier.height(3.dp))
-                            Text(
-                                msg.text.ifBlank { "Thinking..." },
-                                color = Color.White,
-                                fontSize = 14.sp,
-                                lineHeight = 20.sp
-                            )
-                            if (msg.source.isNotBlank()) {
-                                Spacer(Modifier.height(4.dp))
-                                Text(msg.source, color = TextMuted, fontSize = 11.sp)
-                            }
-                        }
+                    Box(contentAlignment = Alignment.Center) {
+                        Text("=", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Medium)
                     }
+                }
+                Surface(
+                    color = Color(0xFF1E222A),
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (aiReady) "✦ $modelLabel" else if (aiLoading) "◌ Loading..." else "Offline AI",
+                            color = if (aiReady) Color(0xFF93C5FD) else subtleText,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                color = Color(0xFF1A1A1A),
+                shape = RoundedCornerShape(50),
+                modifier = Modifier
+                    .size(38.dp)
+                    .clickable {
+                        if (!busy) messages = emptyList()
+                    }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text("↻", color = Color.White, fontSize = 19.sp)
                 }
             }
         }
 
-        Spacer(Modifier.height(8.dp))
-        Row(
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        // Messages area
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
         ) {
-            OutlinedTextField(
-                value = input,
-                onValueChange = { input = it },
-                placeholder = { Text("Ask anything...", color = TextMuted) },
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp, max = 140.dp),
-                maxLines = 5,
-                shape = RoundedCornerShape(14.dp)
-            )
-            Button(
-                onClick = {
-                    val q = input.trim()
-                    if (q.isEmpty() || busy) return@Button
-                    input = ""
-                    busy = true
-                    messages = messages + ChatMsg("user", q) + ChatMsg("ai", "")
-                    val aiIndex = messages.lastIndex
-
-                    scope.launch {
-                        val hits = withContext(Dispatchers.IO) { db.search(q, "All", limit = 2) }
-                        val ref = hits.joinToString("\n") { "[${it.fileName} p.${it.pageNumber}] ${it.snippet}" }
-                        val streamed = StringBuilder()
-
-                        val finalReply = if (aiReady) {
-                            val prompt = if (ref.isNotBlank()) {
-                                "Answer clearly using these notes if relevant:\n$ref\n\nQuestion: $q"
-                            } else {
-                                "Answer clearly and concisely:\n$q"
-                            }
-                            localAi.ask(prompt) { token ->
-                                streamed.append(token)
-                                val partial = streamed.toString()
-                                val updated = messages.toMutableList()
-                                if (aiIndex in updated.indices) {
-                                    updated[aiIndex] = updated[aiIndex].copy(text = partial)
-                                    messages = updated
+            if (messages.isEmpty()) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        if (aiReady) "What can I help with?" else "Load a .gguf model in Settings",
+                        color = Color.White.copy(alpha = 0.85f),
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        if (aiReady) "$modelLabel • 100% Offline" else "OfflineStudyAI Tutor",
+                        color = subtleText,
+                        fontSize = 12.sp
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    items(messages) { msg ->
+                        val isUser = msg.role == "user"
+                        if (isUser) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = Alignment.CenterEnd
+                            ) {
+                                Surface(
+                                    color = userBubbleBg,
+                                    shape = RoundedCornerShape(22.dp),
+                                    modifier = Modifier.widthIn(max = 295.dp)
+                                ) {
+                                    Text(
+                                        msg.text,
+                                        color = Color.White,
+                                        fontSize = 15.sp,
+                                        lineHeight = 22.sp,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp)
+                                    )
                                 }
                             }
                         } else {
-                            hits.firstOrNull()?.snippet ?: "No matching PDF passage found. Load a .gguf model in Settings."
+                            // ChatGPT-style clean borderless AI text directly on OLED black
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = 18.dp)
+                            ) {
+                                Text(
+                                    msg.text.ifBlank { "●" },
+                                    color = Color(0xFFEDEDED),
+                                    fontSize = 15.sp,
+                                    lineHeight = 23.sp
+                                )
+                                if (msg.source.isNotBlank() && msg.source != "[Offline AI]") {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(msg.source, color = subtleText, fontSize = 11.sp)
+                                }
+                            }
                         }
-
-                        val src = hits.firstOrNull()?.let { "[PDF] ${it.fileName} (p.${it.pageNumber})" }
-                            ?: if (aiReady) "[Offline AI]" else ""
-                        val updated = messages.toMutableList()
-                        if (aiIndex in updated.indices) {
-                            updated[aiIndex] = ChatMsg("ai", finalReply.ifBlank { streamed.toString() }, src)
-                            messages = updated
-                        }
-                        busy = false
                     }
-                },
-                modifier = Modifier.height(48.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = AccentGreen),
-                shape = RoundedCornerShape(14.dp)
+                }
+            }
+        }
+
+        // Floating ChatGPT-style rounded pill input bar
+        Surface(
+            color = pillBg,
+            shape = RoundedCornerShape(28.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 4.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(if (busy) "..." else "Send", color = Color.Black, fontWeight = FontWeight.Bold)
+                Text(
+                    "+",
+                    color = Color.White,
+                    fontSize = 24.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp)
+                )
+                TextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    placeholder = {
+                        Text(
+                            "Ask Offline AI",
+                            color = subtleText,
+                            fontSize = 16.sp
+                        )
+                    },
+                    maxLines = 5,
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent,
+                        disabledContainerColor = Color.Transparent,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        cursorColor = Color.White
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp, max = 130.dp)
+                )
+                val canSend = input.isNotBlank() && !busy
+                Surface(
+                    color = if (canSend && !busy) Color.White else Color(0xFF3B82F6),
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clickable {
+                            val q = input.trim()
+                            if (q.isEmpty() || busy) return@clickable
+                            input = ""
+                            busy = true
+                            messages = messages + ChatMsg("user", q) + ChatMsg("ai", "")
+                            val aiIndex = messages.lastIndex
+
+                            scope.launch {
+                                val hits = withContext(Dispatchers.IO) { db.search(q, "All", limit = 2) }
+                                val ref = hits.joinToString("\n") { "[${it.fileName} p.${it.pageNumber}] ${it.snippet}" }
+                                val streamed = StringBuilder()
+
+                                val finalReply = if (aiReady) {
+                                    val prompt = if (ref.isNotBlank()) {
+                                        "Answer clearly using these notes if relevant:\n$ref\n\nQuestion: $q"
+                                    } else {
+                                        "Answer clearly and concisely:\n$q"
+                                    }
+                                    localAi.ask(prompt) { token ->
+                                        val prev = streamed.toString()
+                                        val next = if (prev.isNotEmpty() && token.startsWith(prev)) {
+                                            token
+                                        } else if (token.length >= prev.length && prev.length >= 4 && token.contains(prev.take(4))) {
+                                            token
+                                        } else {
+                                            prev + token
+                                        }
+                                        streamed.clear()
+                                        streamed.append(next)
+                                        val cleanPartial = next
+                                            .replace(Regex("<\\|im[^>]*>|<\\|im.*$|<end_of_turn>|<eos>"), "")
+                                            .trim()
+                                        val updated = messages.toMutableList()
+                                        if (aiIndex in updated.indices) {
+                                            updated[aiIndex] = updated[aiIndex].copy(text = cleanPartial)
+                                            messages = updated
+                                        }
+                                    }
+                                } else {
+                                    hits.firstOrNull()?.snippet ?: "No matching PDF passage found. Load a .gguf model in Settings."
+                                }
+
+                                val src = hits.firstOrNull()?.let { "[PDF] ${it.fileName} (p.${it.pageNumber})" }
+                                    ?: if (aiReady) "[Offline AI]" else ""
+                                val cleanFinal = finalReply
+                                    .ifBlank { streamed.toString() }
+                                    .replace(Regex("<\\|im[^>]*>|<\\|im.*$|<end_of_turn>|<eos>"), "")
+                                    .trim()
+                                val updated = messages.toMutableList()
+                                if (aiIndex in updated.indices) {
+                                    updated[aiIndex] = ChatMsg("ai", cleanFinal, src)
+                                    messages = updated
+                                }
+                                busy = false
+                            }
+                        }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = if (busy) "■" else if (canSend) "↑" else "✦",
+                            color = if (canSend && !busy) Color.Black else Color.White,
+                            fontSize = if (busy) 12.sp else 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
         }
     }
