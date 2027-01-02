@@ -18,8 +18,10 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -218,7 +220,7 @@ fun McqSolverTab(
         ) {
             Column {
                 Text(
-                    "OfflineStudyAI v3.2",
+                    "OfflineStudyAI v4.0",
                     color = Color.White,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold
@@ -277,7 +279,7 @@ fun McqSolverTab(
 
         Spacer(Modifier.height(6.dp))
 
-        // Auto-collapsible Input Box
+        // Auto-growing & auto-collapsible MCQ Input Box
         if (inputExpanded || results.isEmpty()) {
             OutlinedTextField(
                 value = inputText,
@@ -289,9 +291,10 @@ fun McqSolverTab(
                         fontSize = 13.sp
                     )
                 },
+                maxLines = 20,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(145.dp),
+                    .heightIn(min = 110.dp, max = 380.dp),
                 shape = RoundedCornerShape(12.dp)
             )
         } else {
@@ -492,7 +495,7 @@ fun McqSolverTab(
 
         Spacer(Modifier.height(6.dp))
 
-        // Compact 1-line rows (8–12 visible at once!) with Tap-to-Expand
+        // Compact 1-line rows (8–12 visible at once) with Tap-to-Expand
         LazyColumn(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -591,6 +594,7 @@ fun McqSolverTab(
 fun AiChatTab(db: PdfDatabase, localAi: LocalAiEngine) {
     val scope = rememberCoroutineScope()
     val aiReady by localAi.isReady.collectAsState()
+    val listState = rememberLazyListState()
     var input by remember { mutableStateOf("") }
     var messages by remember {
         mutableStateOf(
@@ -604,41 +608,82 @@ fun AiChatTab(db: PdfDatabase, localAi: LocalAiEngine) {
     }
     var busy by remember { mutableStateOf(false) }
 
+    LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(14.dp)
     ) {
-        Text("AI Tutor Chat", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-        Text(
-            if (aiReady) "🤖 AI Ready (Offline RAG)" else "PDF Search Fallback (Load .gguf in Settings)",
-            color = if (aiReady) AccentGreen else TextMuted,
-            fontSize = 12.sp
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column {
+                Text("AI Tutor Chat", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    if (aiReady) "🤖 AI Ready (Live Streaming)" else "PDF Search Fallback (Load .gguf in Settings)",
+                    color = if (aiReady) AccentGreen else TextMuted,
+                    fontSize = 12.sp
+                )
+            }
+            if (messages.size > 1) {
+                TextButton(onClick = {
+                    if (!busy) {
+                        messages = listOf(messages.first())
+                    }
+                }) {
+                    Text("Clear", color = TextMuted, fontSize = 12.sp)
+                }
+            }
+        }
+
         Spacer(Modifier.height(10.dp))
 
+        // ChatGPT-style bubbles: User RIGHT, AI LEFT
         LazyColumn(
+            state = listState,
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             items(messages) { msg ->
-                Surface(
-                    color = if (msg.role == "user") Color(0xFF1E3A5F) else CardDark,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
+                val isUser = msg.role == "user"
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = if (isUser) Alignment.CenterEnd else Alignment.CenterStart
                 ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Text(
-                            if (msg.role == "user") "You" else "AI Tutor",
-                            color = if (msg.role == "user") AccentBlue else AccentGreen,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(msg.text, color = Color.White, fontSize = 13.sp, lineHeight = 19.sp)
-                        if (msg.source.isNotBlank()) {
-                            Spacer(Modifier.height(4.dp))
-                            Text(msg.source, color = TextMuted, fontSize = 11.sp)
+                    Surface(
+                        color = if (isUser) Color(0xFF1D4ED8) else CardDark,
+                        shape = if (isUser) {
+                            RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 4.dp)
+                        } else {
+                            RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 4.dp, bottomEnd = 16.dp)
+                        },
+                        modifier = Modifier.widthIn(max = 310.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp)) {
+                            Text(
+                                if (isUser) "You" else "AI Tutor",
+                                color = if (isUser) Color(0xFFDBEAFE) else AccentGreen,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                msg.text.ifBlank { "Thinking..." },
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp
+                            )
+                            if (msg.source.isNotBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(msg.source, color = TextMuted, fontSize = 11.sp)
+                            }
                         }
                     }
                 }
@@ -646,14 +691,19 @@ fun AiChatTab(db: PdfDatabase, localAi: LocalAiEngine) {
         }
 
         Spacer(Modifier.height(8.dp))
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             OutlinedTextField(
                 value = input,
                 onValueChange = { input = it },
                 placeholder = { Text("Ask anything...", color = TextMuted) },
-                modifier = Modifier.weight(1f),
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp)
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp, max = 140.dp),
+                maxLines = 5,
+                shape = RoundedCornerShape(14.dp)
             )
             Button(
                 onClick = {
@@ -661,28 +711,46 @@ fun AiChatTab(db: PdfDatabase, localAi: LocalAiEngine) {
                     if (q.isEmpty() || busy) return@Button
                     input = ""
                     busy = true
-                    messages = messages + ChatMsg("user", q)
+                    messages = messages + ChatMsg("user", q) + ChatMsg("ai", "")
+                    val aiIndex = messages.lastIndex
+
                     scope.launch {
                         val hits = withContext(Dispatchers.IO) { db.search(q, "All", limit = 2) }
                         val ref = hits.joinToString("\n") { "[${it.fileName} p.${it.pageNumber}] ${it.snippet}" }
-                        val reply = if (aiReady) {
+                        val streamed = StringBuilder()
+
+                        val finalReply = if (aiReady) {
                             val prompt = if (ref.isNotBlank()) {
                                 "Answer clearly using these notes if relevant:\n$ref\n\nQuestion: $q"
                             } else {
                                 "Answer clearly and concisely:\n$q"
                             }
-                            localAi.ask(prompt)
+                            localAi.ask(prompt) { token ->
+                                streamed.append(token)
+                                val partial = streamed.toString()
+                                val updated = messages.toMutableList()
+                                if (aiIndex in updated.indices) {
+                                    updated[aiIndex] = updated[aiIndex].copy(text = partial)
+                                    messages = updated
+                                }
+                            }
                         } else {
                             hits.firstOrNull()?.snippet ?: "No matching PDF passage found. Load a .gguf model in Settings."
                         }
+
                         val src = hits.firstOrNull()?.let { "[PDF] ${it.fileName} (p.${it.pageNumber})" }
                             ?: if (aiReady) "[Offline AI]" else ""
-                        messages = messages + ChatMsg("ai", reply, src)
+                        val updated = messages.toMutableList()
+                        if (aiIndex in updated.indices) {
+                            updated[aiIndex] = ChatMsg("ai", finalReply.ifBlank { streamed.toString() }, src)
+                            messages = updated
+                        }
                         busy = false
                     }
                 },
+                modifier = Modifier.height(48.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = AccentGreen),
-                shape = RoundedCornerShape(12.dp)
+                shape = RoundedCornerShape(14.dp)
             ) {
                 Text(if (busy) "..." else "Send", color = Color.Black, fontWeight = FontWeight.Bold)
             }
@@ -850,7 +918,10 @@ fun SettingsTab(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val aiReady by localAi.isReady.collectAsState()
+    val aiLoading by localAi.isLoading.collectAsState()
     val aiStatus by localAi.status.collectAsState()
+    val savedModels by localAi.savedModels.collectAsState()
+    val activeUri = localAi.savedModelUri()
     var showUnlockDialog by remember { mutableStateOf(false) }
 
     val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -884,18 +955,23 @@ fun SettingsTab(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text("Settings", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
 
-        // Offline AI Model Card
+        // Offline AI Model Card + Saved Models Switcher
         Surface(color = CardDark, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("🤖 Offline AI Model (.gguf)", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text("🤖 Offline AI Models (.gguf)", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 Text(
                     aiStatus,
-                    color = if (aiReady) AccentGreen else TextMuted,
+                    color = when {
+                        aiReady -> AccentGreen
+                        aiLoading -> AccentAmber
+                        else -> TextMuted
+                    },
                     fontSize = 13.sp
                 )
                 Button(
@@ -905,7 +981,7 @@ fun SettingsTab(
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Text(
-                        "📂 Select .gguf Model (Qwen 3.5 / Gemma 4)",
+                        "📂 Add & Save .gguf Model (Qwen 3.5 / Gemma 4)",
                         color = Color.White,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 13.sp
@@ -916,15 +992,72 @@ fun SettingsTab(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp)
                 ) {
-                    Text("🔄 Reload Saved Model", color = Color.White, fontSize = 13.sp)
+                    Text("🔄 Reload Active Model", color = Color.White, fontSize = 13.sp)
+                }
+
+                if (savedModels.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Saved Models (${savedModels.size})",
+                        color = TextMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    savedModels.forEach { model ->
+                        val isActive = model.uri == activeUri
+                        Surface(
+                            color = if (isActive) AccentGreen.copy(alpha = 0.14f) else BgDark,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    model.name,
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                if (isActive) {
+                                    Text(
+                                        if (aiReady) "Active ✅" else "Selected",
+                                        color = AccentGreen,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                } else {
+                                    TextButton(
+                                        onClick = { localAi.switchToSavedModel(model) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("Use", color = AccentBlue, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                Text(
+                                    "✕",
+                                    color = TextMuted,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier
+                                        .padding(start = 8.dp)
+                                        .clickable { localAi.removeSavedModel(model) }
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // Database Info & Permanent Lock Card
+        // Database Info & Backup Card
         Surface(color = CardDark, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("OfflineStudyAI v3.2", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text("OfflineStudyAI v4.0", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 Text("Stored PDFs: $fileCount files ($totalPages pages)", color = Color(0xFFCBD5E1), fontSize = 13.sp)
                 Text("Mode: 100% Offline (No Internet Permission)", color = AccentGreen, fontSize = 12.sp)
                 Button(
@@ -978,6 +1111,8 @@ fun SettingsTab(
                 }
             }
         }
+
+        Spacer(Modifier.height(12.dp))
     }
 
     if (showUnlockDialog) {
