@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -40,17 +41,35 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private val OledBlack = Color(0xFF000000)
+private val DrawerBg = Color(0xFF171717)
 private val BgDark = Color(0xFF0E1420)
 private val CardDark = Color(0xFF182235)
+private val PillBg = Color(0xFF202123)
+private val UserBubbleBg = Color(0xFF2F2F2F)
 private val AccentGreen = Color(0xFF16C172)
 private val AccentBlue = Color(0xFF3B82F6)
 private val AccentAmber = Color(0xFFF59E0B)
-private val TextMuted = Color(0xFF94A3B8)
+private val TextMuted = Color(0xFF9E9E9E)
 
 private val SUBJECTS = listOf("All", "Chemistry", "Math", "Physics", "Biology", "English")
 private val IMPORT_SUBJECTS = listOf("Chemistry", "Math", "Physics", "Biology", "English")
 
-data class ChatMsg(val role: String, val text: String, val source: String = "")
+private enum class AppScreen { CHAT, MCQ, DATABASE, SETTINGS }
+
+data class ChatMsg(
+    val role: String,
+    val text: String,
+    val source: String = "",
+    val attachmentName: String = ""
+)
+
+private data class SavedChatThread(
+    val id: String,
+    val title: String,
+    val updatedAt: Long,
+    val messages: List<ChatMsg>
+)
 
 private fun stripStopTokens(text: String): String =
     text.replace(Regex("<\\|im[^>]*>|<\\|im.*$|<end_of_turn>|<start_of_turn>.*$|<eos>|</s>"), "").trim()
@@ -59,23 +78,18 @@ private fun extractOptionLetter(reply: String, options: Map<String, String>): St
     val clean = stripStopTokens(reply)
     if (clean.isBlank()) return ""
 
-    // 1. Explicit ANS: / ANSWER: patterns
     Regex("(?:ANS|ANSWER|CORRECT\\s*ANSWER)\\s*[:\\-=]?\\s*\\**\\(?([A-D])\\)?\\**", RegexOption.IGNORE_CASE)
         .find(clean)?.groupValues?.get(1)?.uppercase()?.let { return it }
 
-    // 2. Natural sentence pattern: "correct option is B", "choice is (C)"
     Regex("(?:correct|best|right)\\s+(?:option|choice|answer)?\\s*(?:is|:)?\\s*\\**\\(?([A-D])\\)?\\**", RegexOption.IGNORE_CASE)
         .find(clean)?.groupValues?.get(1)?.uppercase()?.let { return it }
 
-    // 3. Leading letter on a line: "B)", "C.", "(A)", "**D**"
     Regex("^\\s*\\**\\(?([A-D])\\)?\\**[.):\\s]", RegexOption.MULTILINE)
         .find(clean)?.groupValues?.get(1)?.uppercase()?.let { return it }
 
-    // 4. Lone letter inside parentheses or entire short reply
     Regex("^\\s*([A-D])\\s*$").find(clean)?.groupValues?.get(1)?.uppercase()?.let { return it }
     Regex("\\(([A-D])\\)").find(clean)?.groupValues?.get(1)?.uppercase()?.let { return it }
 
-    // 5. Fallback: check if reply mentions one unique option's exact text
     val lower = clean.lowercase()
     val matchedKeys = options.entries.filter { (_, v) ->
         val vt = v.trim().lowercase()
@@ -86,11 +100,78 @@ private fun extractOptionLetter(reply: String, options: Map<String, String>): St
     return ""
 }
 
+private fun formatModelLabel(raw: String): String = when {
+    raw.contains("gemma", ignoreCase = true) -> "Gemma 4"
+    raw.contains("qwen", ignoreCase = true) -> "Qwen 3.5"
+    raw.isNotBlank() -> raw.substringBefore("-").take(12)
+    else -> "Offline AI"
+}
+
+private fun historyGroupLabel(updatedAt: Long, now: Long): String {
+    val dayMs = 86_400_000L
+    val diffDays = ((now - updatedAt).coerceAtLeast(0L)) / dayMs
+    return when {
+        diffDays < 1L -> "Today"
+        diffDays < 2L -> "Yesterday"
+        diffDays < 7L -> "Previous 7 Days"
+        diffDays < 30L -> "Previous 30 Days"
+        else -> "Older (30+ Days)"
+    }
+}
+
+private fun loadChatThreads(prefs: SharedPreferences): List<SavedChatThread> {
+    val raw = prefs.getString("chat_history_json", null) ?: return emptyList()
+    return try {
+        val arr = org.json.JSONArray(raw)
+        (0 until arr.length()).mapNotNull { i ->
+            val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+            val id = obj.optString("id")
+            val title = obj.optString("title")
+            val updatedAt = obj.optLong("updatedAt", id.toLongOrNull() ?: System.currentTimeMillis())
+            val msgsArr = obj.optJSONArray("messages") ?: org.json.JSONArray()
+            val msgs = (0 until msgsArr.length()).mapNotNull { j ->
+                val m = msgsArr.optJSONObject(j) ?: return@mapNotNull null
+                ChatMsg(
+                    role = m.optString("role"),
+                    text = m.optString("text"),
+                    source = m.optString("source"),
+                    attachmentName = m.optString("attachmentName")
+                )
+            }
+            if (id.isBlank() || msgs.isEmpty()) null else SavedChatThread(id, title, updatedAt, msgs)
+        }.sortedByDescending { it.updatedAt }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+private fun saveChatThreads(prefs: SharedPreferences, threads: List<SavedChatThread>) {
+    val arr = org.json.JSONArray()
+    threads.sortedByDescending { it.updatedAt }.take(500).forEach { t ->
+        val obj = org.json.JSONObject()
+        obj.put("id", t.id)
+        obj.put("title", t.title)
+        obj.put("updatedAt", t.updatedAt)
+        val msgsArr = org.json.JSONArray()
+        t.messages.forEach { m ->
+            val mo = org.json.JSONObject()
+            mo.put("role", m.role)
+            mo.put("text", m.text)
+            mo.put("source", m.source)
+            mo.put("attachmentName", m.attachmentName)
+            msgsArr.put(mo)
+        }
+        obj.put("messages", msgsArr)
+        arr.put(obj)
+    }
+    prefs.edit().putString("chat_history_json", arr.toString()).apply()
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(background = BgDark, surface = CardDark)) {
+            MaterialTheme(colorScheme = darkColorScheme(background = OledBlack, surface = CardDark)) {
                 OfflineStudyApp()
             }
         }
@@ -100,17 +181,49 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun OfflineStudyApp() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val db = remember { PdfDatabase(context) }
     val localAi = remember { LocalAiEngine(context) }
     val prefs = remember { context.getSharedPreferences("offline_studyai_prefs", Context.MODE_PRIVATE) }
 
-    var activeTab by remember { mutableIntStateOf(0) } // 0 MCQ | 1 AI Chat | 2 Database | 3 Settings
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    var screen by remember { mutableStateOf(AppScreen.CHAT) }
+    var showModelDialog by remember { mutableStateOf(false) }
+
     var fileCount by remember { mutableIntStateOf(db.fileCount()) }
     var totalPages by remember { mutableIntStateOf(db.totalPages()) }
     var files by remember { mutableStateOf(db.listFiles()) }
     var dbLocked by remember { mutableStateOf(prefs.getBoolean("db_locked", true)) }
     var savedBookmarks by remember {
         mutableStateOf(prefs.getStringSet("bookmarks", emptySet())?.toSet() ?: emptySet())
+    }
+
+    // Shared Chat state so Drawer & Top Bar control it seamlessly
+    var threads by remember { mutableStateOf(loadChatThreads(prefs)) }
+    var activeThreadId by remember { mutableStateOf(System.currentTimeMillis().toString()) }
+    var chatMessages by remember { mutableStateOf<List<ChatMsg>>(emptyList()) }
+    var chatBusy by remember { mutableStateOf(false) }
+    var chatSearchQuery by remember { mutableStateOf("") }
+
+    val aiReady by localAi.isReady.collectAsState()
+    val aiLoading by localAi.isLoading.collectAsState()
+    val savedModels by localAi.savedModels.collectAsState()
+    val activeUri = localAi.savedModelUri()
+    val activeModelLabel = remember(aiReady, aiLoading, activeUri) {
+        formatModelLabel(localAi.savedModelName())
+    }
+
+    val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        try {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (_: Exception) {
+        }
+        val name = getDisplayName(context, uri)
+        localAi.saveAndLoadModel(uri, name)
     }
 
     val refreshDb = {
@@ -136,71 +249,779 @@ fun OfflineStudyApp() {
         savedBookmarks.contains(key)
     }
 
-    val isChatTab = activeTab == 1
+    val persistCurrentThread: (List<ChatMsg>) -> Unit = { msgs ->
+        if (msgs.isNotEmpty()) {
+            val firstUser = msgs.firstOrNull { it.role == "user" }?.text.orEmpty()
+            val title = firstUser.replace("\n", " ").trim().take(34).ifBlank { "New chat" }
+            val updated = SavedChatThread(
+                id = activeThreadId,
+                title = title,
+                updatedAt = System.currentTimeMillis(),
+                messages = msgs
+            )
+            val next = (listOf(updated) + threads.filter { it.id != activeThreadId })
+                .sortedByDescending { it.updatedAt }
+            threads = next
+            saveChatThreads(prefs, next)
+        }
+    }
 
-    Scaffold(
-        containerColor = if (isChatTab) Color(0xFF000000) else BgDark,
-        bottomBar = {
-            NavigationBar(containerColor = if (isChatTab) Color(0xFF000000) else Color(0xFF131B2B)) {
-                NavigationBarItem(
-                    selected = activeTab == 0,
-                    onClick = { activeTab = 0 },
-                    icon = { Text("📝", fontSize = 18.sp) },
-                    label = { Text("MCQ") }
-                )
-                NavigationBarItem(
-                    selected = activeTab == 1,
-                    onClick = { activeTab = 1 },
-                    icon = { Text("💬", fontSize = 18.sp) },
-                    label = { Text("AI Chat") }
-                )
-                NavigationBarItem(
-                    selected = activeTab == 2,
-                    onClick = { activeTab = 2 },
-                    icon = { Text("📚", fontSize = 18.sp) },
-                    label = { Text("Database") }
-                )
-                NavigationBarItem(
-                    selected = activeTab == 3,
-                    onClick = { activeTab = 3 },
-                    icon = { Text("⚙️", fontSize = 18.sp) },
-                    label = { Text("Settings") }
-                )
+    val startNewChat: () -> Unit = {
+        if (!chatBusy) {
+            activeThreadId = System.currentTimeMillis().toString()
+            chatMessages = emptyList()
+            screen = AppScreen.CHAT
+        }
+    }
+
+    val filteredThreads = remember(threads, chatSearchQuery) {
+        val q = chatSearchQuery.trim().lowercase()
+        if (q.isEmpty()) threads
+        else threads.filter { t ->
+            t.title.lowercase().contains(q) || t.messages.any { it.text.lowercase().contains(q) }
+        }
+    }
+
+    val groupedThreads = remember(filteredThreads) {
+        val now = System.currentTimeMillis()
+        val order = listOf("Today", "Yesterday", "Previous 7 Days", "Previous 30 Days", "Older (30+ Days)")
+        filteredThreads
+            .groupBy { historyGroupLabel(it.updatedAt, now) }
+            .toList()
+            .sortedBy { order.indexOf(it.first).let { idx -> if (idx < 0) 99 else idx } }
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet(
+                drawerContainerColor = DrawerBg,
+                modifier = Modifier.width(300.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .padding(horizontal = 14.dp, vertical = 14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "OfflineStudyAI",
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "${threads.size} chats",
+                            color = TextMuted,
+                            fontSize = 11.sp
+                        )
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    // Search 30+ day chat history
+                    TextField(
+                        value = chatSearchQuery,
+                        onValueChange = { chatSearchQuery = it },
+                        placeholder = { Text("Search chats...", color = TextMuted, fontSize = 14.sp) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(22.dp),
+                        colors = TextFieldDefaults.colors(
+                            focusedContainerColor = Color(0xFF242424),
+                            unfocusedContainerColor = Color(0xFF242424),
+                            focusedIndicatorColor = Color.Transparent,
+                            unfocusedIndicatorColor = Color.Transparent,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                            cursorColor = Color.White
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+
+                    // Main Menu Items (ChatGPT style!)
+                    DrawerNavRow("💬", "AI Chat", screen == AppScreen.CHAT) {
+                        screen = AppScreen.CHAT
+                        scope.launch { drawerState.close() }
+                    }
+                    DrawerNavRow("⚡", "MCQ Checker (AI + PDF)", screen == AppScreen.MCQ) {
+                        screen = AppScreen.MCQ
+                        scope.launch { drawerState.close() }
+                    }
+                    DrawerNavRow("📚", "PDF Database ($fileCount)", screen == AppScreen.DATABASE) {
+                        screen = AppScreen.DATABASE
+                        scope.launch { drawerState.close() }
+                    }
+                    DrawerNavRow("⚙️", "Settings & Models", screen == AppScreen.SETTINGS) {
+                        screen = AppScreen.SETTINGS
+                        scope.launch { drawerState.close() }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "History (30+ Days)",
+                        color = TextMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+
+                    LazyColumn(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        if (groupedThreads.isEmpty()) {
+                            item {
+                                Text(
+                                    if (threads.isEmpty()) "No saved chats yet" else "No matching chats",
+                                    color = TextMuted,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(8.dp)
+                                )
+                            }
+                        } else {
+                            groupedThreads.forEach { (groupName, groupItems) ->
+                                item(key = "hdr_$groupName") {
+                                    Text(
+                                        groupName,
+                                        color = AccentBlue,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(start = 8.dp, top = 8.dp, bottom = 3.dp)
+                                    )
+                                }
+                                items(groupItems, key = { it.id }) { thread ->
+                                    val isSelected = screen == AppScreen.CHAT && thread.id == activeThreadId
+                                    Surface(
+                                        color = if (isSelected) Color(0xFF2A2A2A) else Color.Transparent,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                if (!chatBusy) {
+                                                    activeThreadId = thread.id
+                                                    chatMessages = thread.messages
+                                                    screen = AppScreen.CHAT
+                                                    scope.launch { drawerState.close() }
+                                                }
+                                            }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                thread.title,
+                                                color = Color.White,
+                                                fontSize = 13.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                "✕",
+                                                color = TextMuted,
+                                                fontSize = 12.sp,
+                                                modifier = Modifier
+                                                    .padding(start = 8.dp)
+                                                    .clickable {
+                                                        val remaining = threads.filter { it.id != thread.id }
+                                                        threads = remaining
+                                                        saveChatThreads(prefs, remaining)
+                                                        if (activeThreadId == thread.id) {
+                                                            startNewChat()
+                                                        }
+                                                    }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    // Unified single-tap Model Switcher chip at bottom of Drawer
+                    Surface(
+                        color = Color(0xFF242424),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showModelDialog = true }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                if (aiReady) "✦ $activeModelLabel" else if (aiLoading) "◌ Loading..." else "Select AI Model",
+                                color = if (aiReady) AccentGreen else Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text("Switch ▾", color = AccentBlue, fontSize = 11.sp)
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+
+                    Button(
+                        onClick = {
+                            startNewChat()
+                            scope.launch { drawerState.close() }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
+                        shape = RoundedCornerShape(24.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                    ) {
+                        Text(
+                            "✎  New chat",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
             }
         }
-    ) { innerPadding ->
-        Box(
+    ) {
+        val screenBg = if (screen == AppScreen.CHAT) OledBlack else BgDark
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .background(if (isChatTab) Color(0xFF000000) else BgDark)
+                .background(screenBg)
         ) {
-            when (activeTab) {
-                0 -> McqSolverTab(
-                    db = db,
-                    localAi = localAi,
-                    fileCount = fileCount,
-                    totalPages = totalPages,
-                    savedBookmarks = savedBookmarks,
-                    isBookmarked = isBookmarked,
-                    onToggleBookmark = toggleBookmark
+            // Unified ChatGPT-style Top Bar (always has '=' Menu + Model Selector + New Chat '✎')
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(screenBg)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(
+                        color = Color(0xFF1A1A1A),
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clickable { scope.launch { drawerState.open() } }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text("=", color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+
+                    // Single unified Model Switcher Pill!
+                    Surface(
+                        color = Color(0xFF1E222A),
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier.clickable { showModelDialog = true }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                text = when (screen) {
+                                    AppScreen.CHAT -> if (aiReady) "✦ $activeModelLabel ▾" else if (aiLoading) "◌ Loading..." else "Select Model ▾"
+                                    AppScreen.MCQ -> "⚡ MCQ • $activeModelLabel ▾"
+                                    AppScreen.DATABASE -> "📚 Database"
+                                    AppScreen.SETTINGS -> "⚙️ Settings"
+                                },
+                                color = if (aiReady) Color(0xFF93C5FD) else TextMuted,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                // Top-right New Chat icon (✎)
+                Surface(
+                    color = Color(0xFF1A1A1A),
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clickable { startNewChat() }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text("✎", color = Color.White, fontSize = 17.sp)
+                    }
+                }
+            }
+
+            // Screen Content
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                when (screen) {
+                    AppScreen.CHAT -> AiChatView(
+                        db = db,
+                        localAi = localAi,
+                        modelLabel = activeModelLabel,
+                        messages = chatMessages,
+                        busy = chatBusy,
+                        onMessagesChange = { chatMessages = it },
+                        onBusyChange = { chatBusy = it },
+                        onPersist = persistCurrentThread,
+                        onOpenMcq = { screen = AppScreen.MCQ },
+                        onOpenDb = { screen = AppScreen.DATABASE }
+                    )
+                    AppScreen.MCQ -> McqSolverTab(
+                        db = db,
+                        localAi = localAi,
+                        fileCount = fileCount,
+                        totalPages = totalPages,
+                        savedBookmarks = savedBookmarks,
+                        isBookmarked = isBookmarked,
+                        onToggleBookmark = toggleBookmark
+                    )
+                    AppScreen.DATABASE -> DatabaseManagerTab(
+                        db = db,
+                        files = files,
+                        dbLocked = dbLocked,
+                        onRefresh = refreshDb
+                    )
+                    AppScreen.SETTINGS -> SettingsTab(
+                        db = db,
+                        localAi = localAi,
+                        fileCount = fileCount,
+                        totalPages = totalPages,
+                        dbLocked = dbLocked,
+                        onToggleLock = toggleDbLock,
+                        onOpenDatabase = { screen = AppScreen.DATABASE },
+                        onRefreshDb = refreshDb
+                    )
+                }
+            }
+        }
+    }
+
+    // Unified Model Switcher Popup
+    if (showModelDialog) {
+        AlertDialog(
+            onDismissRequest = { showModelDialog = false },
+            containerColor = DrawerBg,
+            title = { Text("Choose AI Model", color = Color.White, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (savedModels.isEmpty()) {
+                        Text(
+                            "No .gguf models saved yet. Add Gemma 4 E4B or Qwen 3.5 4B below.",
+                            color = TextMuted,
+                            fontSize = 13.sp
+                        )
+                    } else {
+                        savedModels.forEach { model ->
+                            val isActive = model.uri == activeUri
+                            Surface(
+                                color = if (isActive) AccentGreen.copy(alpha = 0.16f) else Color(0xFF242424),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        if (!isActive) localAi.switchToSavedModel(model)
+                                        showModelDialog = false
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        model.name,
+                                        color = Color.White,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (isActive) {
+                                        Text(
+                                            if (aiReady) "Active ✅" else "Loading",
+                                            color = AccentGreen,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(start = 6.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(4.dp))
+                    Button(
+                        onClick = {
+                            showModelDialog = false
+                            modelPicker.launch(arrayOf("*/*"))
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("📂 Add New .gguf Model", color = Color.White, fontSize = 13.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showModelDialog = false }) {
+                    Text("Close", color = Color.White)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun DrawerNavRow(icon: String, label: String, selected: Boolean, onClick: () -> Unit) {
+    Surface(
+        color = if (selected) Color(0xFF2A2A2A) else Color.Transparent,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(icon, fontSize = 17.sp)
+            Text(
+                label,
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+            )
+        }
+    }
+}
+
+@Composable
+fun AiChatView(
+    db: PdfDatabase,
+    localAi: LocalAiEngine,
+    modelLabel: String,
+    messages: List<ChatMsg>,
+    busy: Boolean,
+    onMessagesChange: (List<ChatMsg>) -> Unit,
+    onBusyChange: (Boolean) -> Unit,
+    onPersist: (List<ChatMsg>) -> Unit,
+    onOpenMcq: () -> Unit,
+    onOpenDb: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val aiReady by localAi.isReady.collectAsState()
+    val listState = rememberLazyListState()
+
+    var input by remember { mutableStateOf("") }
+    var attachedPhotoName by remember { mutableStateOf("") }
+    var showPlusMenu by remember { mutableStateOf(false) }
+
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            attachedPhotoName = getDisplayName(context, uri)
+            Toast.makeText(context, "Photo attached: $attachedPhotoName", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(OledBlack)
+            .padding(horizontal = 14.dp, vertical = 4.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            if (messages.isEmpty()) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        if (aiReady) "What can I help with?" else "Select a .gguf model at the top",
+                        color = Color.White.copy(alpha = 0.88f),
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        if (aiReady) "$modelLabel • 100% Offline" else "OfflineStudyAI • Zero Internet",
+                        color = TextMuted,
+                        fontSize = 12.sp
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    items(messages) { msg ->
+                        if (msg.role == "user") {
+                            Box(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = Alignment.CenterEnd
+                            ) {
+                                Surface(
+                                    color = UserBubbleBg,
+                                    shape = RoundedCornerShape(22.dp),
+                                    modifier = Modifier.widthIn(max = 295.dp)
+                                ) {
+                                    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp)) {
+                                        if (msg.attachmentName.isNotBlank()) {
+                                            Text(
+                                                "📷 ${msg.attachmentName}",
+                                                color = Color(0xFF93C5FD),
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Spacer(Modifier.height(4.dp))
+                                        }
+                                        Text(
+                                            msg.text,
+                                            color = Color.White,
+                                            fontSize = 15.sp,
+                                            lineHeight = 22.sp
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = 18.dp)
+                            ) {
+                                Text(
+                                    msg.text.ifBlank { "●" },
+                                    color = Color(0xFFEDEDED),
+                                    fontSize = 15.sp,
+                                    lineHeight = 23.sp
+                                )
+                                if (msg.source.isNotBlank() && msg.source != "[Offline AI]") {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(msg.source, color = TextMuted, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Attached photo preview strip
+        if (attachedPhotoName.isNotBlank()) {
+            Surface(
+                color = Color(0xFF1F2937),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        "📷 $attachedPhotoName (OCR ready in v5.1)",
+                        color = Color(0xFF93C5FD),
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        "✕",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        modifier = Modifier
+                            .padding(start = 8.dp)
+                            .clickable { attachedPhotoName = "" }
+                    )
+                }
+            }
+        }
+
+        // Floating ChatGPT-style rounded pill input bar
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Surface(
+                color = PillBg,
+                shape = RoundedCornerShape(28.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "+",
+                        color = Color.White,
+                        fontSize = 24.sp,
+                        modifier = Modifier
+                            .padding(horizontal = 8.dp)
+                            .clickable { showPlusMenu = true }
+                    )
+                    TextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        placeholder = { Text("Ask Offline AI", color = TextMuted, fontSize = 16.sp) },
+                        maxLines = 5,
+                        colors = TextFieldDefaults.colors(
+                            focusedContainerColor = Color.Transparent,
+                            unfocusedContainerColor = Color.Transparent,
+                            disabledContainerColor = Color.Transparent,
+                            focusedIndicatorColor = Color.Transparent,
+                            unfocusedIndicatorColor = Color.Transparent,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                            cursorColor = Color.White
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 44.dp, max = 130.dp)
+                    )
+                    val canSend = (input.isNotBlank() || attachedPhotoName.isNotBlank()) && !busy
+                    Surface(
+                        color = if (canSend && !busy) Color.White else AccentBlue,
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clickable {
+                                val photo = attachedPhotoName
+                                val q = input.trim().ifBlank {
+                                    if (photo.isNotBlank()) "Attached photo: $photo" else ""
+                                }
+                                if (q.isEmpty() || busy) return@clickable
+                                input = ""
+                                attachedPhotoName = ""
+                                onBusyChange(true)
+
+                                val withUserAndPlaceholder = messages + ChatMsg("user", q, attachmentName = photo) + ChatMsg("ai", "")
+                                onMessagesChange(withUserAndPlaceholder)
+                                val aiIndex = withUserAndPlaceholder.lastIndex
+
+                                scope.launch {
+                                    val hits = withContext(Dispatchers.IO) { db.search(q, "All", limit = 2) }
+                                    val ref = hits.joinToString("\n") { "[${it.fileName} p.${it.pageNumber}] ${it.snippet}" }
+                                    val streamed = StringBuilder()
+
+                                    val finalReply = if (aiReady) {
+                                        val prompt = if (ref.isNotBlank()) {
+                                            "Answer clearly using these notes if relevant:\n$ref\n\nQuestion: $q"
+                                        } else if (photo.isNotBlank() && q == "Attached photo: $photo") {
+                                            "Tell the user politely in Burmese that the photo ($photo) is attached and offline OCR text reading will be enabled in the next update."
+                                        } else {
+                                            "Answer clearly and concisely:\n$q"
+                                        }
+                                        localAi.ask(prompt) { token ->
+                                            val prev = streamed.toString()
+                                            val next = if (prev.isNotEmpty() && token.startsWith(prev)) {
+                                                token
+                                            } else if (token.length >= prev.length && prev.length >= 4 && token.contains(prev.take(4))) {
+                                                token
+                                            } else {
+                                                prev + token
+                                            }
+                                            streamed.clear()
+                                            streamed.append(next)
+                                            val cleanPartial = stripStopTokens(next)
+                                            val updated = withUserAndPlaceholder.toMutableList()
+                                            if (aiIndex in updated.indices) {
+                                                updated[aiIndex] = updated[aiIndex].copy(text = cleanPartial)
+                                                onMessagesChange(updated)
+                                            }
+                                        }
+                                    } else {
+                                        hits.firstOrNull()?.snippet ?: "Select a .gguf model from the top bar first."
+                                    }
+
+                                    val src = hits.firstOrNull()?.let { "[PDF] ${it.fileName} (p.${it.pageNumber})" }
+                                        ?: if (aiReady) "[Offline AI]" else ""
+                                    val cleanFinal = stripStopTokens(finalReply.ifBlank { streamed.toString() })
+                                    val finalList = withUserAndPlaceholder.toMutableList()
+                                    if (aiIndex in finalList.indices) {
+                                        finalList[aiIndex] = ChatMsg("ai", cleanFinal, src)
+                                    }
+                                    onMessagesChange(finalList)
+                                    onPersist(finalList)
+                                    onBusyChange(false)
+                                }
+                            }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = if (busy) "■" else if (canSend) "↑" else "✦",
+                                color = if (canSend && !busy) Color.Black else Color.White,
+                                fontSize = if (busy) 12.sp else 18.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+
+            DropdownMenu(
+                expanded = showPlusMenu,
+                onDismissRequest = { showPlusMenu = false },
+                modifier = Modifier.background(Color(0xFF242424))
+            ) {
+                DropdownMenuItem(
+                    text = { Text("📷  Attach Photo (Gallery)", color = Color.White) },
+                    onClick = {
+                        showPlusMenu = false
+                        photoPicker.launch("image/*")
+                    }
                 )
-                1 -> AiChatTab(db = db, localAi = localAi)
-                2 -> DatabaseManagerTab(
-                    db = db,
-                    files = files,
-                    dbLocked = dbLocked,
-                    onRefresh = refreshDb
+                DropdownMenuItem(
+                    text = { Text("⚡  Open MCQ Checker (AI + PDF)", color = Color.White) },
+                    onClick = {
+                        showPlusMenu = false
+                        onOpenMcq()
+                    }
                 )
-                3 -> SettingsTab(
-                    db = db,
-                    localAi = localAi,
-                    fileCount = fileCount,
-                    totalPages = totalPages,
-                    dbLocked = dbLocked,
-                    onToggleLock = toggleDbLock,
-                    onOpenDatabase = { activeTab = 2 },
-                    onRefreshDb = refreshDb
+                DropdownMenuItem(
+                    text = { Text("📚  Open PDF Database", color = Color.White) },
+                    onClick = {
+                        showPlusMenu = false
+                        onOpenDb()
+                    }
                 )
             }
         }
@@ -224,9 +1045,9 @@ fun McqSolverTab(
     var useAiMode by remember { mutableStateOf(true) }
     var inputText by remember { mutableStateOf("") }
     var inputExpanded by remember { mutableStateOf(true) }
-    var inputBoxHeightDp by remember { mutableFloatStateOf(165f) } // Draggable/resizable live height!
+    var inputBoxHeightDp by remember { mutableFloatStateOf(165f) }
     var results by remember { mutableStateOf<List<SolvedMcqResult>>(emptyList()) }
-    var filterMode by remember { mutableStateOf("All") } // All | Low% | AI | PDF | Saved
+    var filterMode by remember { mutableStateOf("All") }
     var expandedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var statusText by remember { mutableStateOf("Ready (100% Offline)") }
     var isSolving by remember { mutableStateOf(false) }
@@ -252,27 +1073,18 @@ fun McqSolverTab(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 14.dp, vertical = 8.dp)
+            .padding(horizontal = 14.dp, vertical = 4.dp)
     ) {
-        // Header
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column {
-                Text(
-                    "OfflineStudyAI v4.0",
-                    color = Color.White,
-                    fontSize = 19.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    "$fileCount PDF • $totalPages pages",
-                    color = if (fileCount == 0) AccentAmber else TextMuted,
-                    fontSize = 11.sp
-                )
-            }
+            Text(
+                "$fileCount PDF • $totalPages pages",
+                color = if (fileCount == 0) AccentAmber else TextMuted,
+                fontSize = 12.sp
+            )
             Surface(
                 color = if (aiReady) AccentGreen.copy(alpha = 0.2f) else CardDark,
                 shape = RoundedCornerShape(12.dp)
@@ -280,16 +1092,13 @@ fun McqSolverTab(
                 Text(
                     if (aiReady) "🤖 AI Ready" else "PDF Only",
                     color = if (aiReady) AccentGreen else TextMuted,
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
                 )
             }
         }
 
-        Spacer(Modifier.height(6.dp))
-
-        // Subject chips
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -305,7 +1114,6 @@ fun McqSolverTab(
             }
         }
 
-        // Mode toggle
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
                 selected = useAiMode,
@@ -319,9 +1127,6 @@ fun McqSolverTab(
             )
         }
 
-        Spacer(Modifier.height(4.dp))
-
-        // Draggable / Resizable & Auto-Collapsible MCQ Input Box
         if (inputExpanded || results.isEmpty()) {
             OutlinedTextField(
                 value = inputText,
@@ -338,7 +1143,6 @@ fun McqSolverTab(
                     .height(inputBoxHeightDp.dp),
                 shape = RoundedCornerShape(12.dp)
             )
-            // Drag Handle: slide up/down freely to resize the question box!
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -382,7 +1186,6 @@ fun McqSolverTab(
             Spacer(Modifier.height(6.dp))
         }
 
-        // Action buttons (with Stop button during batch AI verification)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -399,7 +1202,7 @@ fun McqSolverTab(
 
                     isSolving = true
                     filterMode = "All"
-                    expandedIds = emptySet() // Always keep proofs folded cleanly!
+                    expandedIds = emptySet()
                     results = emptyList()
 
                     solveJob = scope.launch {
@@ -410,13 +1213,11 @@ fun McqSolverTab(
                             return@launch
                         }
 
-                        // Compute instant PDF baseline first
                         val pdfBaseline = withContext(Dispatchers.IO) {
                             db.solveMcqBatch(inputText, selectedSubject)
                         }
 
                         if (useAiMode && aiReady) {
-                            // Show instant rows immediately while AI checks each one
                             results = pdfBaseline
                             inputExpanded = false
                             val out = pdfBaseline.toMutableList()
@@ -424,10 +1225,7 @@ fun McqSolverTab(
 
                             for ((idx, mcq) in mcqs.withIndex()) {
                                 statusText = "🤖 AI verifying ${idx + 1}/${mcqs.size}..."
-                                if (idx > 0) {
-                                    // Give native llama.cpp a short breather so #2..#100 never choke!
-                                    delay(300L)
-                                }
+                                if (idx > 0) delay(300L)
 
                                 val hits = withContext(Dispatchers.IO) {
                                     db.search(mcq.questionText, selectedSubject, limit = 1)
@@ -450,7 +1248,6 @@ fun McqSolverTab(
                                 var rawReply = localAi.ask(prompt)
                                 var ansLetter = extractOptionLetter(rawReply, mcq.options)
 
-                                // Automatic 1x retry with ultra-short forced prompt if reply missed A/B/C/D
                                 if (ansLetter !in listOf("A", "B", "C", "D")) {
                                     delay(350L)
                                     val retryPrompt = buildString {
@@ -464,8 +1261,10 @@ fun McqSolverTab(
                                 }
 
                                 val cleanReply = stripStopTokens(rawReply)
-                                val reason = Regex("(?:WHY|REASON)\\s*[:\\-]?\\s*(.+)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-                                    .find(cleanReply)?.groupValues?.get(1)?.trim()
+                                val reason = Regex(
+                                    "(?:WHY|REASON)\\s*[:\\-]?\\s*(.+)",
+                                    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+                                ).find(cleanReply)?.groupValues?.get(1)?.trim()
                                     ?: cleanReply.lines().drop(1).joinToString(" ").ifBlank { cleanReply }.take(220)
 
                                 val fallback = pdfBaseline.getOrNull(idx)
@@ -486,7 +1285,7 @@ fun McqSolverTab(
                                 val finalReason = when {
                                     usedAi -> reason.ifBlank { fallback?.explanation.orEmpty().ifBlank { "Verified by Offline AI." } }
                                     fallback != null && fallback.explanation.isNotBlank() -> fallback.explanation
-                                    fileCount == 0 -> "AI timed out and no PDFs are imported yet. Open Database tab to add PDFs."
+                                    fileCount == 0 -> "No PDFs loaded yet. Add PDFs in Database tab for fallback."
                                     else -> cleanReply.ifBlank { "Could not verify confidently." }
                                 }
 
@@ -506,17 +1305,17 @@ fun McqSolverTab(
                                 if (idx < out.size) out[idx] = item else out.add(item)
                                 results = out.toList()
                             }
-                            statusText = "✅ AI verified $aiCount/${out.size} (tap any row for proof)"
+                            statusText = "✅ AI verified $aiCount/${out.size} (tap row for proof)"
                         } else {
                             results = pdfBaseline
                             inputExpanded = false
                             statusText = if (useAiMode && !aiReady) {
-                                "✅ PDF checked ${pdfBaseline.size} (Load .gguf for AI)"
+                                "✅ PDF checked ${pdfBaseline.size} (Select model at top for AI)"
                             } else {
-                                "✅ PDF checked ${pdfBaseline.size} (tap any row for proof)"
+                                "✅ PDF checked ${pdfBaseline.size} (tap row for proof)"
                             }
                         }
-                        expandedIds = emptySet() // Keep all reasons collapsed!
+                        expandedIds = emptySet()
                         isSolving = false
                     }
                 },
@@ -554,7 +1353,6 @@ fun McqSolverTab(
 
         Spacer(Modifier.height(4.dp))
 
-        // Status + Copy Key / Copy All
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -596,7 +1394,6 @@ fun McqSolverTab(
             }
         }
 
-        // Filter chips
         if (results.isNotEmpty() || savedBookmarks.isNotEmpty()) {
             Row(
                 modifier = Modifier
@@ -617,7 +1414,6 @@ fun McqSolverTab(
 
         Spacer(Modifier.height(4.dp))
 
-        // Ultra-compact 1-line rows (10–15+ visible at once!) with proofs ALWAYS folded until tapped
         LazyColumn(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -713,292 +1509,6 @@ fun McqSolverTab(
 }
 
 @Composable
-fun AiChatTab(db: PdfDatabase, localAi: LocalAiEngine) {
-    val scope = rememberCoroutineScope()
-    val aiReady by localAi.isReady.collectAsState()
-    val aiLoading by localAi.isLoading.collectAsState()
-    val listState = rememberLazyListState()
-    val modelLabel = remember(aiReady, aiLoading) {
-        val raw = localAi.savedModelName()
-        when {
-            raw.contains("gemma", ignoreCase = true) -> "Gemma 4"
-            raw.contains("qwen", ignoreCase = true) -> "Qwen 3.5"
-            raw.isNotBlank() -> raw.substringBefore("-").take(12)
-            else -> "Offline AI"
-        }
-    }
-
-    var input by remember { mutableStateOf("") }
-    var messages by remember { mutableStateOf<List<ChatMsg>>(emptyList()) }
-    var busy by remember { mutableStateOf(false) }
-
-    LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
-        }
-    }
-
-    val oledBlack = Color(0xFF000000)
-    val pillBg = Color(0xFF202123)
-    val userBubbleBg = Color(0xFF2F2F2F)
-    val subtleText = Color(0xFF9E9E9E)
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(oledBlack)
-            .padding(horizontal = 14.dp, vertical = 8.dp)
-    ) {
-        // Minimal ChatGPT-style top bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Surface(
-                    color = Color(0xFF1A1A1A),
-                    shape = RoundedCornerShape(50),
-                    modifier = Modifier.size(38.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text("=", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
-                Surface(
-                    color = Color(0xFF1E222A),
-                    shape = RoundedCornerShape(50)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = if (aiReady) "✦ $modelLabel" else if (aiLoading) "◌ Loading..." else "Offline AI",
-                            color = if (aiReady) Color(0xFF93C5FD) else subtleText,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
-            }
-
-            Surface(
-                color = Color(0xFF1A1A1A),
-                shape = RoundedCornerShape(50),
-                modifier = Modifier
-                    .size(38.dp)
-                    .clickable {
-                        if (!busy) messages = emptyList()
-                    }
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Text("↻", color = Color.White, fontSize = 19.sp)
-                }
-            }
-        }
-
-        // Messages area
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-        ) {
-            if (messages.isEmpty()) {
-                Column(
-                    modifier = Modifier.align(Alignment.Center),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text(
-                        if (aiReady) "What can I help with?" else "Load a .gguf model in Settings",
-                        color = Color.White.copy(alpha = 0.85f),
-                        fontSize = 21.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        if (aiReady) "$modelLabel • 100% Offline" else "OfflineStudyAI Tutor",
-                        color = subtleText,
-                        fontSize = 12.sp
-                    )
-                }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    items(messages) { msg ->
-                        val isUser = msg.role == "user"
-                        if (isUser) {
-                            Box(
-                                modifier = Modifier.fillMaxWidth(),
-                                contentAlignment = Alignment.CenterEnd
-                            ) {
-                                Surface(
-                                    color = userBubbleBg,
-                                    shape = RoundedCornerShape(22.dp),
-                                    modifier = Modifier.widthIn(max = 295.dp)
-                                ) {
-                                    Text(
-                                        msg.text,
-                                        color = Color.White,
-                                        fontSize = 15.sp,
-                                        lineHeight = 22.sp,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp)
-                                    )
-                                }
-                            }
-                        } else {
-                            // ChatGPT-style clean borderless AI text directly on OLED black
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(end = 18.dp)
-                            ) {
-                                Text(
-                                    msg.text.ifBlank { "●" },
-                                    color = Color(0xFFEDEDED),
-                                    fontSize = 15.sp,
-                                    lineHeight = 23.sp
-                                )
-                                if (msg.source.isNotBlank() && msg.source != "[Offline AI]") {
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(msg.source, color = subtleText, fontSize = 11.sp)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Floating ChatGPT-style rounded pill input bar
-        Surface(
-            color = pillBg,
-            shape = RoundedCornerShape(28.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 4.dp)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "+",
-                    color = Color.White,
-                    fontSize = 24.sp,
-                    modifier = Modifier.padding(horizontal = 8.dp)
-                )
-                TextField(
-                    value = input,
-                    onValueChange = { input = it },
-                    placeholder = {
-                        Text(
-                            "Ask Offline AI",
-                            color = subtleText,
-                            fontSize = 16.sp
-                        )
-                    },
-                    maxLines = 5,
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = Color.Transparent,
-                        unfocusedContainerColor = Color.Transparent,
-                        disabledContainerColor = Color.Transparent,
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent,
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        cursorColor = Color.White
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 44.dp, max = 130.dp)
-                )
-                val canSend = input.isNotBlank() && !busy
-                Surface(
-                    color = if (canSend && !busy) Color.White else Color(0xFF3B82F6),
-                    shape = RoundedCornerShape(50),
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clickable {
-                            val q = input.trim()
-                            if (q.isEmpty() || busy) return@clickable
-                            input = ""
-                            busy = true
-                            messages = messages + ChatMsg("user", q) + ChatMsg("ai", "")
-                            val aiIndex = messages.lastIndex
-
-                            scope.launch {
-                                val hits = withContext(Dispatchers.IO) { db.search(q, "All", limit = 2) }
-                                val ref = hits.joinToString("\n") { "[${it.fileName} p.${it.pageNumber}] ${it.snippet}" }
-                                val streamed = StringBuilder()
-
-                                val finalReply = if (aiReady) {
-                                    val prompt = if (ref.isNotBlank()) {
-                                        "Answer clearly using these notes if relevant:\n$ref\n\nQuestion: $q"
-                                    } else {
-                                        "Answer clearly and concisely:\n$q"
-                                    }
-                                    localAi.ask(prompt) { token ->
-                                        val prev = streamed.toString()
-                                        val next = if (prev.isNotEmpty() && token.startsWith(prev)) {
-                                            token
-                                        } else if (token.length >= prev.length && prev.length >= 4 && token.contains(prev.take(4))) {
-                                            token
-                                        } else {
-                                            prev + token
-                                        }
-                                        streamed.clear()
-                                        streamed.append(next)
-                                        val cleanPartial = stripStopTokens(next)
-                                        val updated = messages.toMutableList()
-                                        if (aiIndex in updated.indices) {
-                                            updated[aiIndex] = updated[aiIndex].copy(text = cleanPartial)
-                                            messages = updated
-                                        }
-                                    }
-                                } else {
-                                    hits.firstOrNull()?.snippet ?: "No matching PDF passage found. Load a .gguf model in Settings."
-                                }
-
-                                val src = hits.firstOrNull()?.let { "[PDF] ${it.fileName} (p.${it.pageNumber})" }
-                                    ?: if (aiReady) "[Offline AI]" else ""
-                                val cleanFinal = stripStopTokens(finalReply.ifBlank { streamed.toString() })
-                                val updated = messages.toMutableList()
-                                if (aiIndex in updated.indices) {
-                                    updated[aiIndex] = ChatMsg("ai", cleanFinal, src)
-                                    messages = updated
-                                }
-                                busy = false
-                            }
-                        }
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text(
-                            text = if (busy) "■" else if (canSend) "↑" else "✦",
-                            color = if (canSend && !busy) Color.Black else Color.White,
-                            fontSize = if (busy) 12.sp else 18.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 fun DatabaseManagerTab(
     db: PdfDatabase,
     files: List<PdfFileEntry>,
@@ -1045,7 +1555,7 @@ fun DatabaseManagerTab(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("PDF Database", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("PDF Database", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
             Surface(
                 color = if (dbLocked) AccentGreen.copy(alpha = 0.2f) else AccentAmber.copy(alpha = 0.2f),
                 shape = RoundedCornerShape(10.dp)
@@ -1199,9 +1709,6 @@ fun SettingsTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Text("Settings", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-
-        // Offline AI Model Card + Saved Models Switcher
         Surface(color = CardDark, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("🤖 Offline AI Models (.gguf)", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
@@ -1294,10 +1801,9 @@ fun SettingsTab(
             }
         }
 
-        // Database Info & Backup Card
         Surface(color = CardDark, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("OfflineStudyAI v4.0", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text("OfflineStudyAI v5.0", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 Text("Stored PDFs: $fileCount files ($totalPages pages)", color = Color(0xFFCBD5E1), fontSize = 13.sp)
                 Text("Mode: 100% Offline (No Internet Permission)", color = AccentGreen, fontSize = 12.sp)
                 Button(
@@ -1318,7 +1824,6 @@ fun SettingsTab(
             }
         }
 
-        // Permanent Lock Card
         Surface(color = CardDark, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
